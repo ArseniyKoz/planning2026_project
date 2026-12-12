@@ -173,12 +173,7 @@ def evaluate_track(
                 else:
                     p, v, actual = apply_recorded(case, action)
                     states[name] = (p + ego.xy[frame - ego.start], v)
-                    dp = p - case.reference[0]
-                    # The online objective is averaged over H. Executed stages have equal weight.
-                    costs[name] += float(
-                        case.horizon
-                        * (case.position_weight * (dp @ dp) + case.accel_weight * (action @ action))
-                    )
+                    costs[name] += case.executed_stage_cost(p, action)
                     row.update(action=action.tolist(), next_position=states[name][0].tolist())
                     executed[name] += 1
                     if actual is not None and actual < -float(tol.clearance):
@@ -234,7 +229,7 @@ def reconcile_replays(db, rid, actor, start):
            WHEN max(case_status='proved_infeasible') THEN 'proved_infeasible' ELSE 'unresolved' END AS label
            FROM trials WHERE recording=? AND ego=? AND segment=? AND mode='replay' GROUP BY frame)
            UPDATE trials AS t SET case_status=s.label, outcome=CASE WHEN s.label='witnessed_feasible'
-           AND t.U IS NULL AND t.error IS NULL AND json_extract(t.data,'$.method_status')='infeasible'
+           AND t.outcome='reported_infeasible' AND t.error IS NULL
            THEN 'false_infeasible' ELSE t.outcome END FROM status AS s
            WHERE t.recording=? AND t.ego=? AND t.segment=? AND t.mode='replay' AND t.frame=s.frame
            AND t.case_status<>s.label""",
@@ -350,7 +345,14 @@ def run(config, recipe, out, listing, options, thread_vars):
         prepare(cat, rows, directory, originals)
         report_preparation(cat, config.suite, rows, maps, directory, out, audit=audit, originals=originals)
         return 0
-    methods, plugins = resolve_methods(config)
+    # A caller may put the run or its corpus cache inside a method package.
+    # Both are benchmark artifacts; the release packs have their own digest in the catalogue.
+    excluded = {(directory / pack["name"]).resolve() for pack in cat["packs"]}
+    if "originals" in cat:
+        excluded.add((directory / cat["originals"]["name"]).resolve())
+    if out is not None:
+        excluded.add(out.resolve())
+    methods, plugins = resolve_methods(config, excluded=excluded)
     require_loadable(plugins)
     if resume:
         # run_session checks the original schedule against the manifest and SQLite identity.

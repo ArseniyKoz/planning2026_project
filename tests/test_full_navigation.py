@@ -11,15 +11,17 @@ from contextlib import closing, redirect_stdout
 from dataclasses import replace
 from fractions import Fraction
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
 
 from mpcbench.__main__ import main
 from mpcbench.collision import full_run
+from mpcbench.collision.benchmark import evaluate_scene
 from mpcbench.collision.checker import BoundChecker, Tolerances, assess
 from mpcbench.collision.model import Model
-from mpcbench.collision.problem import nominal_encounters, rational_array
+from mpcbench.collision.problem import Scene, nominal_encounters, rational_array
 from mpcbench.collision.recordings import Recording, apply_recorded, load_catalog, periodic_shifts
 from mpcbench.experiments import DATA
 
@@ -83,6 +85,35 @@ def write_suite(root):
 
 
 class FullNavigationTests(unittest.TestCase):
+    def test_executed_stage_cost_agrees_across_runners_and_horizons(self):
+        def accelerate(case, emit, rng):
+            emit(np.tile([1., 0.], (case.horizon, 1)))
+
+        for horizon in (4, 8):
+            with self.subTest(horizon=horizon), closing(sqlite3.connect(":memory:")) as db:
+                row, data = fixture()
+                row.update(intervals=horizon)
+                data.update(ids=["ego"], offsets=[0, horizon + 1], frames=np.arange(horizon + 1),
+                            xy=np.zeros((horizon + 1, 2)), radii=[.5])
+                rec = Recording(row, data)
+                ego = rec.segments[0]
+                case = rec.case(ego, 0, horizon)
+                origin = dict(group="unit", source="acme", family="unit", interaction="none",
+                              exposure="clear", near_pairs=0)
+                scene = Scene("view", origin, "recorded", (case,), np.empty((0, horizon + 1, 2)))
+                _, episode = evaluate_scene(scene, "closed-loop", "test", accelerate, Tolerances(),
+                                            Fraction(100), 10000, 1, 42, case.rational(), io.StringIO())
+                db.executescript(full_run.SCHEMA)
+                full_run.evaluate_track(db, rec, ego, range(1), ("view", "ego", 0, "closed-loop", 1),
+                                        {"test": accelerate}, horizon, Fraction(100), 10000, 42, 42,
+                                        SimpleNamespace(committed=lambda *args: None), 1)
+                cost, executed = db.execute("SELECT realized_cost,executed FROM episodes").fetchone()
+                self.assertEqual((episode["executed_moves"], executed), (1, 1))
+                # Unit diameter, one metre/s², native ACME acceleration limit of 2.5.
+                expected = (.5 * rec.dt**2)**2 + .02 / 2.5**2
+                self.assertAlmostEqual(cost, expected)
+                self.assertAlmostEqual(episode["realized_cost"], expected)
+
     def test_published_complete_inventory(self):
         catalog = load_catalog(DATA / "navigation-full.json.gz")
         worlds = [r for r in catalog["recordings"] if r["source"] == "navground"]

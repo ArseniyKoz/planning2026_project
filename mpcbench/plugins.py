@@ -2,6 +2,7 @@
 
 import ast
 import builtins
+import hashlib
 import importlib.util
 import inspect
 import sys
@@ -15,6 +16,7 @@ from .report import digest, hash_source_bytes
 
 
 HOOK_ARGUMENTS = {"create_controller": ("model", "rng"), "solve_collision": ("case", "emit", "rng")}
+_CACHE_DIRS = {"__pycache__", ".git", ".pytest_cache", ".ruff_cache", ".mypy_cache"}
 
 
 class _CurrentSource(SourceFileLoader):
@@ -101,13 +103,33 @@ def _python_imports(file, source, root):
             yield base, name.partition(".")[0], level == 0
 
 
-def _source_snapshot(entry, source):
-    """Capture package sources or follow the local imports of a standalone file."""
+def _package_files(directory, excluded, parents=()):
+    real = directory.resolve()
+    if real in parents:
+        raise ValueError(f"circular directory link in method package: {directory}")
+    for path in directory.iterdir():
+        if path.is_dir():
+            if path.name not in _CACHE_DIRS and path.resolve() not in excluded:
+                yield from _package_files(path, excluded, (*parents, real))
+        elif path.suffix not in {".pyc", ".pyo"} and path.is_file() and path.resolve() not in excluded:
+            yield path
+
+
+def _source_snapshot(entry, source, excluded=()):
+    """Capture package code and fingerprint its data, or follow a standalone file's imports."""
     root = entry.parent
     sources = {entry: source}
     if entry.name == "__init__.py":
-        sources.update((p, p.read_bytes()) for p in root.rglob("*.py") if p != entry)
-        return sources, set(), set()
+        resources = {}
+        for path in _package_files(root, excluded):
+            if path == entry:
+                continue
+            if path.suffix == ".py":
+                sources[path] = path.read_bytes()
+            else:
+                with path.open("rb") as stream:
+                    resources[path.relative_to(root).as_posix()] = hashlib.file_digest(stream, "sha256").hexdigest()
+        return sources, set(), set(), resources
     bare, dependencies = set(), set()
     pending = [entry]
     while pending:
@@ -137,7 +159,7 @@ def _source_snapshot(entry, source):
                 if dependency not in sources:
                     sources[dependency] = dependency.read_bytes()
                     pending.append(dependency)
-    return sources, bare, dependencies
+    return sources, bare, dependencies, {}
 
 
 def _declared_hooks(source):
@@ -198,7 +220,7 @@ def _validate_hook(callback, hook):
 def load_plugin(entry, source, fingerprint, hook="create_controller", *, snapshot=None):
     if _PackageImports not in sys.meta_path:
         sys.meta_path.insert(0, _PackageImports)
-    sources, bare_imports, _ = snapshot if snapshot is not None else _source_snapshot(entry, source)
+    sources, bare_imports, _, _ = snapshot if snapshot is not None else _source_snapshot(entry, source)
     name = _module_name(entry, fingerprint)
     loader = _CurrentSource(name, entry, sources, bare_imports)
     spec = importlib.util.spec_from_file_location(name, entry, loader=loader,
@@ -235,7 +257,7 @@ def plugin_fingerprint(info):
 
 
 def controllers(config, *, builtins=METHODS, baseline=BASELINE, defaults=None, hook="create_controller",
-                all_methods=False):
+                all_methods=False, excluded=()):
     explicit = dict.fromkeys(_entry_point(path) for path in config.plugins)
     paths = catalog_paths(config.methods_dir) if config.methods_dir is not None else ()
     catalog = dict.fromkeys(_entry_point(path) for path in paths)
@@ -268,14 +290,14 @@ def controllers(config, *, builtins=METHODS, baseline=BASELINE, defaults=None, h
         package = entry.name == "__init__.py"
         info = {"entry_file": f"{name}/__init__.py" if package else entry.name, "sha256": hash_source_bytes(source)}
         requested = name in config.methods or entry in explicit
-        snapshot = _source_snapshot(entry, source)
-        sources, _, imports = snapshot
+        snapshot = _source_snapshot(entry, source, excluded)
+        sources, _, imports, resources = snapshot
         dependencies.update(imports - {entry})
         if package or len(sources) > 1:
-            hashes = sorted((p.relative_to(entry.parent).as_posix(), hash_source_bytes(data))
-                            for p, data in sources.items())
+            hashes = {p.relative_to(entry.parent).as_posix(): hash_source_bytes(data) for p, data in sources.items()}
+            hashes.update(resources)
             info["package_sha256" if package else "source_tree_sha256"] = digest(
-                "".join(f"{path}:{value}\n" for path, value in hashes)
+                "".join(f"{path}:{value}\n" for path, value in sorted(hashes.items()))
             )
         fingerprint = plugin_fingerprint(info)
         try:
@@ -313,11 +335,11 @@ def default_method_names(config):
     return defaults
 
 
-def resolve_methods(config, *, all_methods=False):
+def resolve_methods(config, *, all_methods=False, excluded=()):
     """Load this run's methods, or every compatible candidate for --list-methods."""
     builtins, defaults, hook = _track(config)
     return controllers(config, builtins=builtins, baseline=defaults[0], defaults=defaults, hook=hook,
-                       all_methods=all_methods)
+                       all_methods=all_methods, excluded=excluded)
 
 
 def require_loadable(plugins):

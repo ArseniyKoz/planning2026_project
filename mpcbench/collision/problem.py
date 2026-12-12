@@ -73,6 +73,12 @@ class Case:
     def horizon(self):
         return len(self.reference)
 
+    def executed_stage_cost(self, position, acceleration):
+        """Undo horizon averaging when accumulating the cost of one executed action."""
+        dp = position - self.reference[0]
+        da = acceleration - self.accel_reference[0]
+        return float(self.horizon * (self.position_weight * (dp @ dp) + self.accel_weight * (da @ da)))
+
     def collision_pieces(self):
         """Flatten in exactly the order used by emit().violations and Model.pairs."""
         for obstacle in self.obstacles:

@@ -42,7 +42,7 @@ def classify_fixed(rows, case, exact, tol):
         label = "unresolved"
     for r in rows:
         r["case_status"] = label
-        if label == "witnessed_feasible" and r["method_status"] == "infeasible" and r["U"] is None:
+        if label == "witnessed_feasible" and r["outcome"] == "reported_infeasible":
             r["outcome"] = "false_infeasible"
 
 
@@ -72,8 +72,7 @@ def evaluate_scene(scene, mode, method, solve, tol, epsilon, budget, repeat, see
                 outcome = "method_error" if failed_by_deadline else "no_certified_action_at_deadline"
             else:
                 position, velocity, gap = advance(scene, k, case, action)
-                dp, da = position - case.reference[0], action - case.accel_reference[0]
-                realized_cost += float(case.position_weight * (dp @ dp) + case.accel_weight * (da @ da))
+                realized_cost += case.executed_stage_cost(position, action)
                 moves += 1
                 record.update(applied=action.tolist(), next_position=position.tolist(), actual_physical_min_m=gap)
                 if gap is not None:
@@ -160,11 +159,11 @@ def run(config, recipe, out, listing, thread_vars):
         stats = summarize(fixed)
         write_csv(out / "trials.csv", fixed)
         write_csv(out / "summary.csv", stats)
-        print("method                 feasible     at epsilon      rejected between nodes (scenes)")
+        print("method                 feasible     at epsilon    by deadline    rejected between nodes (scenes)")
         for r in stats:
             if r["scope"] == "all":
                 print(f"{r['method']:<19} {r['feasible']:>6}/{r['trials']:<6} {r['at_gap']:>5}/{r['trials']:<6}"
-                      f" {r['rejected_between_node_scenes']:>8}")
+                      f" {r['certified_by_deadline']:>10} {r['rejected_between_node_scenes']:>13}")
     if navigation:
         write_csv(out / "navigation.csv", navigation)
         write_csv(out / "navigation-summary.csv", navigation_summary(navigation))
