@@ -11,20 +11,25 @@ class Model:
     B: np.ndarray
     q: np.ndarray             # diagonal state weights
     r: np.ndarray             # diagonal input weights
-    q_terminal: np.ndarray
+    q_terminal: np.ndarray    # diagonal as a vector, or a full symmetric PSD matrix
     x_min: np.ndarray
     x_max: np.ndarray
     u_min: np.ndarray
     u_max: np.ndarray
     horizon: int
     dt: float
+    state_bounds_at: str = "future"  # future: x1..xH, stages: x0..x(H-1), all: x0..xH
+
+    @property
+    def bounded_state_nodes(self):
+        return {"future": slice(1, None), "stages": slice(None, -1), "all": slice(None)}[self.state_bounds_at]
 
 
 @dataclass(frozen=True)
 class Observation:
     step: int
     state: np.ndarray
-    reference: np.ndarray    # (horizon + 1, state dimension), starts at this step
+    reference: np.ndarray    # H stage targets followed by the terminal target
 
 
 @dataclass

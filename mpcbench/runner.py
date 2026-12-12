@@ -25,10 +25,16 @@ def timed_call(fn, *args):
 
 def bounds(value, lower, upper):
     excess = np.maximum(0, np.maximum(lower - value, value - upper))
-    return bool(np.any(excess > BOUND_TOL)), float(np.max(excess / (upper - lower)))
+    width = upper - lower
+    if not np.isfinite(width).all():
+        finite_end = np.where(np.isfinite(lower), lower, np.where(np.isfinite(upper), upper, 0))
+        width = np.where(np.isfinite(width), width, np.maximum(1.0, np.abs(finite_end)))
+    return bool(np.any(excess > BOUND_TOL)), float(np.max(excess / width))
 
 
 def squared(value, weights):
+    if weights.ndim == 2:
+        return float(value @ weights @ value)
     return float(weights @ np.square(value))
 
 
@@ -36,12 +42,18 @@ def plan_quality(m, obs, decision):
     plan = array(decision.plan, "plan", (m.horizon, len(m.r)))
     if not np.allclose(plan[0], decision.action, atol=1e-9, rtol=0):
         raise ValueError("the first planned input differs from action")
-    x, cost, violated = obs.state, 0.0, False
+    x, cost = obs.state, 0.0
+    states = [x]
     for k, u in enumerate(plan):
         cost += squared(x - obs.reference[k], m.q) + squared(u, m.r)
         x = m.A @ x + m.B @ u
-        violated |= bounds(u, m.u_min, m.u_max)[0] or bounds(x, m.x_min, m.x_max)[0]
-    return cost + squared(x - obs.reference[-1], m.q_terminal), not violated
+        states.append(x)
+    violated = (bounds(plan, m.u_min, m.u_max)[0] or
+                bounds(np.asarray(states)[m.bounded_state_nodes], m.x_min, m.x_max)[0])
+    cost += squared(x - obs.reference[-1], m.q_terminal)
+    if not np.isfinite(cost):
+        raise ValueError("nonfinite plan cost")
+    return cost, not violated
 
 
 def counter(value):
@@ -90,14 +102,19 @@ def run_episode(scenario, method, factory, mode, seed, deadline_ms):
                     # Plugins may mutate their copy of the observation. Score on the original.
                     nominal, admissible = plan_quality(m, Observation(k, state, ref), decision)
                     record.update(plan_cost=nominal, plan_within_limits=admissible)
+                    if mode == "replay" and scenario.replay_plan_costs is not None:
+                        reference_cost = float(scenario.replay_plan_costs[k])
+                        record.update(replay_reference_plan_cost=reference_cost,
+                                      plan_cost_minus_reference=nominal - reference_cost if admissible else None)
                 next_state = m.A @ state + m.B @ action + scenario.disturbances[k]
-                dx = next_state - ref[1]
+                dx = next_state - scenario.reference[k + 1]
                 # Replay measures one-step outcomes, closed loop measures the full control episode.
                 deviation = dx if mode == "replay" else state - ref[0]
                 stage = squared(deviation, m.q) + squared(action, m.r)
                 new_cost = cost + stage
                 if k == scenario.steps - 1 and mode == "closed-loop":
-                    new_cost += squared(dx, m.q_terminal)
+                    terminal_error = dx if scenario.terminal_reference is None else next_state - scenario.terminal_reference
+                    new_cost += squared(terminal_error, m.q_terminal)
                 if not np.isfinite(new_cost):
                     raise ValueError("nonfinite cost")
                 x_bad, x_excess = bounds(next_state, m.x_min, m.x_max)

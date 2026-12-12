@@ -26,6 +26,8 @@ class Scenario:
     reference: np.ndarray
     disturbances: np.ndarray
     replay_states: np.ndarray
+    terminal_reference: np.ndarray | None = None
+    replay_plan_costs: np.ndarray | None = None
 
     @property
     def steps(self):
@@ -33,21 +35,53 @@ class Scenario:
 
     def preview(self, k):
         indices = np.minimum(k + np.arange(self.model.horizon + 1), self.steps)
-        return self.reference[indices]
+        preview = self.reference[indices]
+        if self.terminal_reference is not None:
+            preview[-1] = self.terminal_reference
+        return preview
+
+
+def bound_vector(raw, name, size):
+    if len(raw) != size:
+        raise ValueError(f"{name}: expected {size} bound entries")
+    values = array([0.0 if v is None else v for v in raw], name, (size,))
+    missing = [v is None for v in raw]
+    values[missing] = -np.inf if name.endswith("_min") else np.inf
+    return values
+
+
+def terminal_weight(raw, nx):
+    if np.ndim(raw) == 1:
+        weights = array(raw, "q_terminal", (nx,))
+        if np.any(weights < 0):
+            raise ValueError("terminal weights must be nonnegative")
+        return weights
+    weights = array(raw, "q_terminal", (nx, nx))
+    tolerance = 1e-12 * max(1.0, np.linalg.norm(weights, ord=np.inf))
+    if not np.allclose(weights, weights.T, atol=tolerance, rtol=0):
+        raise ValueError("q_terminal must be symmetric")
+    symmetric = (weights + weights.T) / 2
+    if np.linalg.eigvalsh(symmetric)[0] < -tolerance:
+        raise ValueError("q_terminal must be positive semidefinite")
+    return symmetric
 
 
 def parse_model(raw, horizon):
     nx, nu = len(raw["q"]), len(raw["r"])
     if not nx or not nu or type(horizon) is not int or horizon < 1:
         raise ValueError("state, input and horizon dimensions must be positive")
-    values = {key: array(raw[key], key, (nx,)) for key in ("q", "q_terminal", "x_min", "x_max")}
-    values.update({key: array(raw[key], key, (nu,)) for key in ("r", "u_min", "u_max")})
+    values = {key: bound_vector(raw[key], key, size) for key, size in
+              (("x_min", nx), ("x_max", nx), ("u_min", nu), ("u_max", nu))}
     model = Model(array(raw["A"], "A", (nx, nx)), array(raw["B"], "B", (nx, nu)),
-                  **values, horizon=horizon, dt=float(raw["dt"]))
+                  q=array(raw["q"], "q", (nx,)), r=array(raw["r"], "r", (nu,)),
+                  q_terminal=terminal_weight(raw["q_terminal"], nx), **values, horizon=horizon,
+                  dt=float(raw["dt"]), state_bounds_at=raw.get("state_bounds_at", "future"))
     if not np.isfinite(model.dt) or model.dt <= 0:
         raise ValueError("dt must be positive and finite")
-    if (model.q < 0).any() or (model.q_terminal < 0).any() or (model.r <= 0).any():
-        raise ValueError("q and q_terminal must be nonnegative and r positive")
+    if model.state_bounds_at not in ("future", "all", "stages"):
+        raise ValueError("state_bounds_at must be future, all, or stages")
+    if (model.q < 0).any() or (model.r <= 0).any():
+        raise ValueError("q must be nonnegative and r positive")
     if (model.x_min >= model.x_max).any() or (model.u_min >= model.u_max).any():
         raise ValueError("each bound must have a positive width")
     return model
@@ -55,10 +89,15 @@ def parse_model(raw, horizon):
 
 def read_suite(path: Path):
     doc = json.loads(path.read_text(encoding="utf-8"))
-    if doc["version"] != 1:
+    if doc["version"] not in (1, 2):
         raise ValueError("unsupported suite version")
     scenarios = []
     for raw in doc["scenarios"]:
+        if doc["version"] == 2 and "origin" in raw:
+            origin = raw["origin"]
+            if not isinstance(origin, dict) or not all(isinstance(origin.get(k), str) and origin[k]
+                                                        for k in ("source", "family")):
+                raise ValueError(f"{raw['id']}: origin needs source and family names")
         model = parse_model(doc["models"][raw["model"]], raw["horizon"])
         t, nx = len(raw["disturbances"]), len(model.q)
         if t < 1 or not isinstance(raw["id"], str) or not raw["id"]:
@@ -68,6 +107,8 @@ def read_suite(path: Path):
             array(raw["reference"], "reference", (t + 1, nx)),
             array(raw["disturbances"], "disturbances", (t, nx)),
             array(raw["replay_states"], "replay_states", (t, nx)),
+            array(raw["terminal_reference"], "terminal_reference", (nx,)) if "terminal_reference" in raw else None,
+            array(raw["replay_plan_costs"], "replay_plan_costs", (t,)) if "replay_plan_costs" in raw else None,
         ))
     if not scenarios or len({s.id for s in scenarios}) != len(scenarios):
         raise ValueError("the suite needs scenarios with unique ids")

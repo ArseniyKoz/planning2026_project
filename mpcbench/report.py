@@ -92,6 +92,9 @@ def summaries(episodes, latencies):
     result = []
     for key, group in sorted(groups.items()):
         item = dict(zip(("scenario", "mode", "method"), key))
+        item["horizon"] = group[0].get("horizon")
+        if "source" in group[0]:
+            item.update(source=group[0]["source"], family=group[0]["family"])
         item.update(episodes=len(group), complete=sum(r["status"] == "complete" for r in group),
                     within_limits=sum(r["within_limits"] for r in group),
                     paired=sum(r["paired_speedup"] is not None for r in group),
