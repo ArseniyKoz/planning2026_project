@@ -74,56 +74,64 @@ def _python_siblings(directory):
             yield from path.rglob("*.py")
 
 
-def _standalone_sources(entry, source):
-    """Follow local Python imports recursively without sharing modules between submissions."""
+def _python_imports(file, source, root):
+    try:
+        tree = ast.parse(source, filename=str(file))
+    except (ValueError, SyntaxError):
+        return  # compile reports errors when the module is actually used
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names, level = [a.name for a in node.names], 0
+        elif isinstance(node, ast.ImportFrom):
+            names = [node.module] if node.module else [a.name for a in node.names]
+            level = node.level
+        else:
+            continue
+        base = root
+        if level:
+            if level > len(file.relative_to(root).parts):
+                continue
+            base = file.parents[level - 1]
+        for name in names:
+            yield base, name.partition(".")[0], level == 0
+
+
+def _source_snapshot(entry, source):
+    """Capture package sources or follow the local imports of a standalone file."""
     root = entry.parent
-    sources, bare, dependencies = {entry: source}, set(), set()
+    sources = {entry: source}
+    if entry.name == "__init__.py":
+        sources.update((p, p.read_bytes()) for p in root.rglob("*.py") if p != entry)
+        return sources, set(), set()
+    bare, dependencies = set(), set()
     pending = [entry]
     while pending:
         file = pending.pop()
-        try:
-            tree = ast.parse(sources[file], filename=str(file))
-        except (ValueError, SyntaxError):
-            continue  # compile reports errors when the module is actually used
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                names, level = [a.name for a in node.names], 0
-            elif isinstance(node, ast.ImportFrom):
-                names = [node.module] if node.module else [a.name for a in node.names]
-                level = node.level
+        for base, top, absolute in _python_imports(file, sources[file], root):
+            package, module = base / top, base / (top + ".py")
+            dynamic = absolute and top == "importlib"
+            if dynamic:
+                # Dynamic relative imports can name any importable sibling at call time.
+                files = _python_siblings(root)
+            elif absolute and (top == "mpcbench" or top in sys.stdlib_module_names):
+                continue
+            elif module.is_file() and not (package / "__init__.py").is_file():
+                files = (module,)
+            elif package.is_dir():
+                files = package.rglob("*.py")
             else:
                 continue
-            base = file.parent if level else root
-            for _ in range(1, level):
-                base = base.parent
-            if not base.is_relative_to(root):
-                continue
-            for name in names:
-                top = name.split(".")[0]
-                package, module = base / top, base / (top + ".py")
-                if level == 0 and top in sys.stdlib_module_names:
-                    if top != "importlib":
-                        continue
-                    # Dynamic relative imports can name any Python sibling at call time.
-                    files = _python_siblings(root)
-                elif package.is_dir():
-                    files = package.rglob("*.py")
-                elif module.is_file():
-                    files = (module,)
-                else:
+            if absolute and not dynamic:
+                installed = PathFinder.find_spec(top)
+                if installed and installed.origin and Path(installed.origin).resolve() not in (module, package / "__init__.py"):
                     continue
-                if level == 0 and top not in sys.stdlib_module_names:
-                    installed = PathFinder.find_spec(top)
-                    if top == "mpcbench" or (installed and installed.origin and
-                            Path(installed.origin).resolve() not in (module, package / "__init__.py")):
-                        continue
-                    bare.add(top)
-                for dependency in files:
-                    if level or top != "importlib":
-                        dependencies.add(dependency)
-                    if dependency not in sources:
-                        sources[dependency] = dependency.read_bytes()
-                        pending.append(dependency)
+                bare.add(top)
+            for dependency in files:
+                if not dynamic:
+                    dependencies.add(dependency)
+                if dependency not in sources:
+                    sources[dependency] = dependency.read_bytes()
+                    pending.append(dependency)
     return sources, bare, dependencies
 
 
@@ -151,9 +159,10 @@ class _MissingHook(ValueError):
     pass
 
 
-def load_plugin(entry, sources, bare_imports, fingerprint, hook):
+def load_plugin(entry, source, fingerprint, hook="create_controller", *, snapshot=None):
     if _PackageImports not in sys.meta_path:
         sys.meta_path.insert(0, _PackageImports)
+    sources, bare_imports, _ = snapshot if snapshot is not None else _source_snapshot(entry, source)
     name = "mpcbench_plugin_" + digest(str(entry) + fingerprint)
     loader = _CurrentSource(name, entry, sources, bare_imports)
     spec = importlib.util.spec_from_file_location(name, entry, loader=loader,
@@ -207,12 +216,9 @@ def controllers(config, *, builtins=METHODS, baseline=BASELINE, defaults=None, h
         package = entry.name == "__init__.py"
         info = {"entry_file": f"{name}/__init__.py" if package else entry.name, "sha256": hash_source_bytes(source)}
         requested = name in config.methods or entry in explicit or entry.parent in explicit
-        if package:
-            sources = {p: p.read_bytes() for p in entry.parent.rglob("*.py") if p != entry}
-            sources[entry], bare = source, set()
-        else:
-            sources, bare, imports = _standalone_sources(entry, source)
-            dependencies.update(imports - {entry})
+        snapshot = _source_snapshot(entry, source)
+        sources, _, imports = snapshot
+        dependencies.update(imports - {entry})
         fingerprint = info["sha256"]
         if package or len(sources) > 1:
             hashes = sorted((p.relative_to(entry.parent).as_posix(), hash_source_bytes(data))
@@ -220,7 +226,7 @@ def controllers(config, *, builtins=METHODS, baseline=BASELINE, defaults=None, h
             fingerprint = digest("".join(f"{path}:{value}\n" for path, value in hashes))
             info["package_sha256" if package else "source_tree_sha256"] = fingerprint
         try:
-            factory = load_plugin(entry, sources, bare, fingerprint, hook)
+            factory = load_plugin(entry, source, fingerprint, hook, snapshot=snapshot)
         except (Exception, SystemExit) as exc:
             if not requested and _declared_hooks(source) == {"create_controller", "solve_collision"} - {hook}:
                 continue

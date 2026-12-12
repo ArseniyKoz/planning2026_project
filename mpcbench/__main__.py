@@ -93,6 +93,10 @@ def default_experiment(options):
         return "collision-smoke" if suite.get("task") == "collision" else None
     if "horizon" in options or METHODS.keys() & set(options.get("methods", ())):
         return None
+    if "methods" in options:
+        from .collision.baselines import METHODS as collision_methods
+        if collision_methods.keys() & set(options["methods"]):
+            return "collision-smoke"
     if "scenarios" in options:
         # Older commands select an ID from the built-in linear suite without naming an experiment.
         with Experiment().suite.open(encoding="utf-8") as file:

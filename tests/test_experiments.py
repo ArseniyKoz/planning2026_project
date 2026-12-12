@@ -33,6 +33,11 @@ class ExperimentTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual((manifest["task"], manifest["experiment"]["file"]), ("collision", "collision-smoke.toml"))
+            selected = Path(folder) / "selected"
+            result = cli("--method", "full-soc", "--methods-dir", ROOT / "methods", "--out", selected)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            manifest = json.loads((selected / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual((manifest["task"], manifest["methods"]), ("collision", ["full-soc"]))
         legacy = cli("--scenario", "thermal-load", "--list-scenarios")
         self.assertEqual(legacy.returncode, 0, legacy.stderr)
         self.assertIn("thermal-load", legacy.stdout)
