@@ -1,64 +1,48 @@
 # Бенчмарк MPC для обхода препятствий
 
-**Что сдать** — pull request в `main` с вашим методом MPC и сравнением с `full-soc`. Измеряем время до плана с проверенным зазором между узлами и заданной точностью по стоимости.
+Бенчмарк сравнивает методы MPC на одинаковых задачах обхода движущихся препятствий. Основная метрика — время до плана с проверенным зазором между узлами и заданной точностью по стоимости. Эталон — `full-soc`.
 
 ## Первый запуск
 
-Нужны доступ к репозиторию, Git, GitHub CLI и `uv`.
+Нужны Git и [uv](https://docs.astral.sh/uv/getting-started/installation/). Данные для четырёх тестовых задач входят в репозиторий.
 
 ```sh
-gh auth login --hostname github.com
-gh repo clone ArseniyKoz/planning2026_project
+git clone https://github.com/ArseniyKoz/planning2026_project.git
 cd planning2026_project
-git switch -c method/my_mpc
+uv run --locked python -m mpcbench --experiment collision-smoke
 ```
 
-## Добавить метод
+## Участие
 
-Создайте файл `methods/my_mpc/__init__.py`. Замените расчёт `controls` своим алгоритмом. Передайте в `emit` массив ускорений формы `(case.horizon, 2)` в м/с². [Пример метода](methods/adaptive_intervals/__init__.py) · [Поля задачи](mpcbench/collision/problem.py)
+Каждый метод размещается в своём пакете `methods/<имя>/`. Для примера `my_mpc` создайте файл `methods/my_mpc/__init__.py`. В функции `solve_collision` передайте свой план в `emit` как массив ускорений формы `(case.horizon, 2)` в м/с². [Пример реализации](methods/adaptive_intervals/__init__.py) · [Поля задачи](mpcbench/collision/problem.py)
 
 ```python
 def solve_collision(case, emit, rng):
-    controls = case.accel_reference.copy()
+    controls = case.accel_reference.copy()  # замените расчётом своего метода
     emit(controls)
 ```
 
-## Проверить
-
-Первая команда проверяет подключение на 4 задачах. Вторая сравнивает метод с `full-soc` на 70 задачах при дедлайне 100 мс. Эталон добавляется автоматически.
+Проверьте метод на четырёх задачах `collision-smoke`, затем сравните с эталоном на 70 задачах `collision-dev` при дедлайне 100 мс. Флаг `--method` включает в прогон ваш метод и `full-soc`.
 
 ```sh
-uv run --locked python -m mpcbench --experiment collision-smoke --method my_mpc --out results/my_mpc/smoke-01
-uv run --locked python -m mpcbench --experiment collision-dev --method my_mpc --deadline-ms 100 --out results/my_mpc/dev-01
+uv run --locked python -m mpcbench --experiment collision-smoke --method my_mpc
+uv run --locked python -m mpcbench --experiment collision-dev --method my_mpc --deadline-ms 100 --out results/my_mpc-dev
 ```
 
-## Что лежит в `results/`
+Метод принимается через pull request в `main`.
 
-Здесь хранятся локальные отчёты и кэш данных. Стенд создаёт каталог прогона по пути из `--out`. Без этого флага именем служат дата и время UTC. Для следующего замера укажите новое имя, например `dev-02`. Git игнорирует `results/`.
+- В ветке разместите код метода и, если появились зависимости, обновлённые `pyproject.toml` и `uv.lock`.
+- В описании кратко изложите принцип метода. Для своего метода и `full-soc` приведите строки `scope=all` из `summary.csv`. Для сравнения достаточно столбцов `method`, `trials`, `at_gap`, `missed_gap_deadline`, `p95_first_gap_ms` и `errors`.
 
-```text
-results/
-  my_mpc/dev-01/          # результат второй команды
-    summary.csv           # итог по методам — откройте первым
-    trials.csv            # одна строка на попытку
-    events.jsonl          # кандидаты и результаты их проверки
-    manifest.json         # параметры запуска, версии и сведения о машине
-  navigation-corpus-v1/   # кэш входных данных, появляется при работе с полным корпусом
-```
+## Результаты
 
-В полном прогоне `navigation-full` подробные измерения хранятся в `results.sqlite3`. Итоговая таблица также называется `summary.csv`.
+Каталог отчёта задаёт `--out`. Для команды `collision-dev` выше это `results/my_mpc-dev/`.
 
-## Отправить
+| Файл | Содержимое |
+|---|---|
+| `summary.csv` | Число попыток, сертификатов, пропусков дедлайна и ошибок по методам. p95 времени до сертификата считается по успешным попыткам. |
+| `manifest.json` | Параметры запуска, версии кода и данных, сведения о машине. |
+| `trials.csv`, `events.jsonl` | В локальном replay — исход каждой попытки и журнал проверенных кандидатов. |
+| `results.sqlite3`, `coverage.csv`, `groups.csv` | В `navigation-full` — измерения по кадрам, охват данных и сводка по группам. |
 
-Опишите метод одним предложением. Из `results/my_mpc/dev-01/summary.csv` возьмите строки `scope=all` для `my_mpc` и `full-soc`. В PR укажите попытки (`trials`), решения с сертификатом (`at_gap`), пропуски дедлайна (`missed_gap_deadline`), p95 времени до сертификата (`p95_first_gap_ms`) и ошибки (`errors`).
-
-Если добавили зависимость через `uv add`, включите в коммит `pyproject.toml` и `uv.lock`.
-
-```sh
-git add -- methods/my_mpc
-git commit -m "Add my_mpc"
-git push -u origin HEAD
-gh pr create --base main
-```
-
-Итоговый прогон всех методов организатор выполняет на одной машине. [Полный корпус и метрики](experiments/data/navigation-full.md) · [Другие эксперименты](experiments/README.md)
+[Полный корпус navground и ACME](experiments/data/navigation-full.md) · [Конфигурации экспериментов](experiments/README.md)
