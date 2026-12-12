@@ -34,7 +34,9 @@
 ```sh
 git switch main
 git pull --ff-only
-uv run --locked python -m mpcbench --methods-dir methods --suite suites/heldout.json
+uv run --locked python -m mpcbench --methods-dir methods --suite suites/external-heldout.json
 ```
 
 Стенд найдёт все методы в каталоге, добавит `mpc-warm` и `mpc-cold` и выполнит сравнения последовательно. `results/<время>/summary.csv` содержит общую таблицу. В соседнем `manifest.json` сохраняются Git-коммит, список методов, хеши их Python-кода, параметры и сведения о машине.
+
+Этот набор содержит 54 внешних сценария. Для короткой проверки прежний трёхсценарный набор доступен через `--suite suites/heldout.json`. [Источники и особенности внешнего набора](../suites/EXTERNAL.md)

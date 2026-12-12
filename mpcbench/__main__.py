@@ -58,6 +58,7 @@ def main(argv=None):
     p = argparse.ArgumentParser(description="Compare MPC computation and control quality with a warm MPC baseline.")
     p.add_argument("--suite", type=Path, default=ROOT / "suites" / "dev.json")
     p.add_argument("--scenario", action="append", help="select scenario ID (repeatable)")
+    p.add_argument("--source", action="append", help="select a published source such as osqp-control or caesar (repeatable)")
     p.add_argument("--mode", choices=("both", "replay", "closed-loop"), default="both")
     p.add_argument("--plugin", type=Path, action="append", default=[], help="controller file or package (repeatable)")
     p.add_argument("--methods-dir", type=Path, help="run every controller file and package in this directory")
@@ -94,13 +95,22 @@ def main(argv=None):
             plugins[name] = info
     except (OSError, KeyError, ValueError, TypeError, ImportError) as error:
         p.error(str(error))
+    origins = {raw["id"]: raw["origin"] for raw in suite["scenarios"] if "origin" in raw}
+    if args.source:
+        available = {origin["source"] for origin in origins.values()}
+        if set(args.source) - available:
+            p.error(f"unknown source; available in this suite: {sorted(available)}")
+        cases = [s for s in cases if origins.get(s.id, {}).get("source") in args.source]
     if args.scenario:
         unknown = set(args.scenario) - {s.id for s in cases}
         if unknown:
             p.error(f"unknown scenario IDs: {sorted(unknown)}")
         cases = [s for s in cases if s.id in args.scenario]
     if args.horizon is not None:
-        cases = [replace(s, model=replace(s.model, horizon=args.horizon)) for s in cases]
+        # A frozen optimum belongs to the published horizon.
+        cases = [replace(s, model=replace(s.model, horizon=args.horizon),
+                         replay_plan_costs=s.replay_plan_costs if s.model.horizon == args.horizon else None)
+                 for s in cases]
     stamp = datetime.now(timezone.utc)
     out = args.out or ROOT / "results" / stamp.strftime("%Y%m%dT%H%M%S%fZ")
     if out.exists():
@@ -118,6 +128,11 @@ def main(argv=None):
         "repeat": args.repeat, "order_seed": args.seed, "deadline_ms_override": args.deadline_ms,
         "bound_tolerance": BOUND_TOL,
     }
+    if "provenance" in suite:
+        manifest["suite_provenance"] = suite["provenance"]
+        for case in cases:
+            if case.id in origins:
+                manifest["scenarios"][case.id]["origin"] = origins[case.id]
     out.mkdir(parents=True, exist_ok=False)
     write_json(out / "manifest.json", manifest)
     episodes, latencies = [], defaultdict(list)
@@ -134,6 +149,9 @@ def main(argv=None):
                     summary, actions = run_episode(case, name, methods[name], mode, seed,
                                                    args.deadline_ms or case.model.dt * 1000)
                     summary.update(repeat=repeat, order=len(episodes) + 1, horizon=case.model.horizon)
+                    if origins:
+                        origin = origins.get(case.id, {})
+                        summary.update(source=origin.get("source"), family=origin.get("family"))
                     episodes.append(summary)
                     for action in actions:
                         action.update(scenario=case.id, method=name, mode=mode, repeat=repeat)
