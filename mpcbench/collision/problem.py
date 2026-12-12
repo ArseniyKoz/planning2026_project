@@ -39,6 +39,15 @@ class Obstacle:
     radius: float
     centers: np.ndarray
     normals: np.ndarray
+    start: int = 0  # first observed knot in the prediction window
+    name: str = ""
+    wall: bool = False  # an inward unit normal defines a static half-plane
+
+    def pieces(self):
+        """One constraint per observed interval, or at a lone observed knot."""
+        for i, normal in enumerate(self.normals):
+            end = self.centers[i + 1] if i + 1 < len(self.centers) else None
+            yield self.start + i, normal, self.centers[i], end
 
 
 @dataclass(frozen=True)
@@ -64,14 +73,20 @@ class Case:
     def horizon(self):
         return len(self.reference)
 
+    def collision_pieces(self):
+        """Flatten in exactly the order used by emit().violations and Model.pairs."""
+        for obstacle in self.obstacles:
+            for k, normal, start, end in obstacle.pieces():
+                yield obstacle, k, normal, start, end
+
     def rational(self):
         scalars = ("dt", "position_weight", "accel_weight", "max_accel", "max_speed",
                    "robot_radius", "margin")
         values = {name: Fraction(getattr(self, name)) for name in scalars}
         for name in ("p0", "v0", "reference", "accel_reference"):
             values[name] = rational_array(getattr(self, name))
-        obstacles = tuple(Obstacle(Fraction(o.radius), rational_array(o.centers),
-                                   rational_array(o.normals)) for o in self.obstacles)
+        obstacles = tuple(replace(o, radius=Fraction(o.radius), centers=rational_array(o.centers),
+                                  normals=rational_array(o.normals)) for o in self.obstacles)
         return replace(self, obstacles=obstacles, **values)
 
 
@@ -122,21 +137,29 @@ class Scene:
 def nominal_encounters(case):
     """Proximity of the straight reference chords, before any optimization."""
     guide = np.vstack((case.p0, case.reference))
-    pairs = longest = neighbors = 0
-    for obs in case.obstacles:
-        rel = guide - obs.centers
+    pairs = longest = 0
+    close_agents = set()
+    for i, obs in enumerate(case.obstacles):
+        rel = guide[obs.start:obs.start+len(obs.centers)] - obs.centers
         delta = np.diff(rel, axis=0)
         denom = np.sum(delta**2, axis=1)
         t = np.divide(-np.sum(rel[:-1]*delta, axis=1), denom, out=np.zeros_like(denom), where=denom > 0)
-        distance = np.linalg.norm(rel[:-1] + np.clip(t, 0, 1)[:, None]*delta, axis=1)
+        if obs.wall:
+            at_knots = rel @ obs.normals[0]
+            distance = np.minimum(at_knots[:-1],at_knots[1:]) if len(at_knots)>1 else at_knots
+        elif len(rel) == 1:
+            distance = np.linalg.norm(rel,axis=1)
+        else:
+            distance = np.linalg.norm(rel[:-1] + np.clip(t, 0, 1)[:, None]*delta, axis=1)
         near = distance <= 1.25 * (case.robot_radius + obs.radius + case.margin)
-        neighbors += int(near.any())
+        if near.any() and not obs.wall:
+            close_agents.add(obs.name or i)
         pairs += int(near.sum())
         streak = 0
         for flag in near:
             streak = streak + 1 if flag else 0
             longest = max(longest, streak)
-    return dict(near_pairs=pairs, near_neighbors=neighbors, longest_near_run=longest,
+    return dict(near_pairs=pairs, near_neighbors=len(close_agents), longest_near_run=longest,
                 exposure="persistent" if longest >= 2 else "isolated" if pairs else "clear")
 
 

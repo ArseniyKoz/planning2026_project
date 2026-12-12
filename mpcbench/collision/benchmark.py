@@ -28,16 +28,21 @@ def fixed_status(trials, scenes, exact, tol):
         grouped[r["scenario"]].append(r)
     for scene in scenes:
         rows = grouped[scene.id]
-        if any(r["U"] is not None for r in rows):
-            label = "witnessed_feasible"
-        elif BoundChecker(scene.windows[0], exact[scene.id], tol).proves_infeasible():
-            label = "proved_infeasible"
-        else:
-            label = "unresolved"
-        for r in rows:
-            r["case_status"] = label
-            if label == "witnessed_feasible" and r["method_status"] == "infeasible" and r["U"] is None:
-                r["outcome"] = "false_infeasible"
+        classify_fixed(rows, scene.windows[0], exact[scene.id], tol)
+
+
+def classify_fixed(rows, case, exact, tol):
+    if any(r["U"] is not None for r in rows):
+        label = "witnessed_feasible"
+    elif (any(abs(v) > exact.max_speed + tol.speed for v in exact.v0)
+          or BoundChecker(case, exact, tol).proves_infeasible()):
+        label = "proved_infeasible"
+    else:
+        label = "unresolved"
+    for r in rows:
+        r["case_status"] = label
+        if label == "witnessed_feasible" and r["method_status"] == "infeasible" and r["U"] is None:
+            r["outcome"] = "false_infeasible"
 
 
 def evaluate_scene(scene, mode, method, solve, tol, epsilon, budget, repeat, seed, exact, stream):

@@ -118,17 +118,22 @@ def assess(case, controls, tol):
     projected, physical, worst_times, violations, endpoints = [], [], [], [], []
     for obstacle in case.obstacles:
         radii = case.robot_radius + obstacle.radius
-        for k, normal in enumerate(obstacle.normals):
-            r0 = positions[k] - obstacle.centers[k]
-            r1 = linear[k] - (obstacle.centers[k + 1] - obstacle.centers[k])
-            r2 = quadratic[k]
-            q0, q1, q2 = normal @ r0 - radii - case.margin, normal @ r1, normal @ r2
+        for k, normal, start, end in obstacle.pieces():
+            r0 = positions[k] - start
+            q0 = normal @ r0 - radii - case.margin
+            if end is None:
+                q1 = q2 = 0
+                distance = hypot(*r0) - float(radii)
+            else:
+                r1, r2 = linear[k] - (end - start), quadratic[k]
+                q1, q2 = normal @ r1, normal @ r2
+                distance = None if obstacle.wall else physical_clearance(r0, r1, r2, radii)
             qmin, time = minimum_quadratic(q0, q1, q2)
             endpoints.append(min(q0, q0 + q1 + q2))
             pair = len(worst_times)
             worst_times.append(time)
             projected.append(qmin)
-            physical.append(physical_clearance(r0, r1, r2, radii))
+            physical.append(float(qmin + case.margin) if obstacle.wall else distance)
             if qmin < -tol.clearance:
                 violations.append((pair, float(time)))
 
@@ -160,10 +165,10 @@ class BoundChecker:
         self._pairs = []
         for obstacle in exact_case.obstacles:
             separation = exact_case.robot_radius + obstacle.radius + exact_case.margin - tolerances.clearance
-            for k, normal in enumerate(obstacle.normals):
-                start = normal @ obstacle.centers[k] + separation
-                motion = normal @ (obstacle.centers[k + 1] - obstacle.centers[k])
-                self._pairs.append((k, normal, start, motion))
+            for k, normal, first, last in obstacle.pieces():
+                start = normal @ first + separation
+                motion = normal @ (last - first) if last is not None else 0
+                self._pairs.append((k, normal, start, motion, last is not None))
 
     def lower(self, worst_times, target=None):
         # Any sample gives a valid relaxation. Dyadic samples avoid growing
@@ -249,11 +254,12 @@ class BoundChecker:
                     sums[1] += ws
                     sums[2] += ws * s
         for pair, (w0, w1, w2) in moments.items():
-            k, normal, start, motion = self._pairs[pair]
+            k, normal, start, motion, interval = self._pairs[pair]
             constant += w0 * start + w1 * motion
             position[k] -= w0 * normal
-            speed[k] -= (h * w1) * normal
-            accel[k] -= (half_h2 * w2) * normal
+            if interval:
+                speed[k] -= (h * w1) * normal
+                accel[k] -= (half_h2 * w2) * normal
 
         for k in reversed(range(n)):
             p_next, v_next = position[k + 1], speed[k + 1]

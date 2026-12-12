@@ -8,11 +8,13 @@ def solve_collision(case, emit, rng):
     return "finished"
 ```
 
-Для проверки своего метода используйте `--experiment collision-dev --method <имя>`. Для общего прогона после слияния pull request в `main` используйте `--experiment collision-heldout`. Эталон `full-soc` входит в сравнение автоматически.
+Для отладки используйте `--experiment collision-dev --method <имя>`. Для полного прогона после слияния pull request в `main` используйте `--experiment navigation-full`. Прежнюю таблицу по 555 локальным окнам воспроизводит `--experiment collision-heldout`. При выборе своего метода эталон `full-soc` входит в сравнение автоматически.
 
 Во время запуска `case.epsilon` задаёт целевой абсолютный разрыв по стоимости, `case.deadline_ms` — время на решение в миллисекундах, `case.tolerances` — допуски `clearance`, `speed` и `accel`. Значения ε и допусков представлены точными дробями, для численного решателя их можно преобразовать через `float()`.
 
-В `case.p0` и `case.v0` лежат положение и скорость на момент решения. `case.reference` и `case.accel_reference` имеют форму H × 2. Для каждого `o` в `case.obstacles` доступны `o.radius`, центры прогноза `o.centers` формы (H+1) × 2 и нормали `o.normals` формы H × 2. Остальные параметры — `dt`, `robot_radius`, `margin`, `max_speed`, `max_accel`, `position_weight` и `accel_weight`. Допускается несколько вызовов `emit`. Статус `"infeasible"` обозначает заявление метода о несовместности. Совместимость с другим типом эксперимента определяется по экспортируемой функции.
+В `case.p0` и `case.v0` лежат положение и скорость на момент решения. `case.reference` и `case.accel_reference` имеют форму H × 2. У каждого препятствия есть `radius`, `centers`, `normals`, `start` (первый узел) и `name`. В коротком наборе центры занимают H+1 узлов, нормали — H интервалов. В полном наборе сосед может появиться или уйти в середине горизонта. Одно наблюдение задаёт ограничение в одном узле. У периодических копий одного соседа совпадает `name`. У стен коридора `wall=True` и нормаль направлена внутрь.
+
+Функция `case.collision_pieces()` выдаёт `(obstacle, k, normal, center_start, center_end)` в порядке строк модели. При `center_end is None` проверяется положение в узле k, в том числе конечном. Пара в `emit(...).violations` содержит порядковый номер этого элемента и время от 0 до 1 внутри интервала. Для точечного наблюдения время равно нулю. Готовая `mpcbench.collision.model.Model` поддерживает эти случаи. Остальные параметры — `dt`, `robot_radius`, `margin`, `max_speed`, `max_accel`, `position_weight` и `accel_weight`. Статус `"infeasible"` обозначает заявление метода о несовместности.
 
 ## Контроллеры линейного MPC
 
@@ -45,12 +47,13 @@ def solve_collision(case, emit, rng):
 
 ## Автору общего прогона
 
-После слияния нужных pull request обновите ветку `main` на выбранной машине и запустите отложенный набор из корня клона.
+После слияния нужных pull request обновите ветку `main` на выбранной машине. В полном пресете 38 284 375 решений replay на метод за повтор. Для первого прогона на всей длительности одной записи укажите её ID. Уберите `--scenario`, когда нужен весь корпус.
 
 ```sh
 git switch main
 git pull --ff-only
-uv run --locked python -m mpcbench --experiment collision-heldout
+uv run --locked python -m mpcbench --experiment navigation-full --count
+uv run --locked python -m mpcbench --experiment navigation-full --scenario acme-gmu-engr_elev_6 --out results/elevator
 ```
 
 Стенд найдёт совместимые методы, добавит бейзлайны выбранного трека и выполнит сравнения последовательно. `results/<время>/summary.csv` содержит общую таблицу. В соседнем `manifest.json` сохраняются Git-коммит, список методов, хеши их Python-кода, параметры и сведения о машине. Для прежних контроллеров используется `--experiment heldout`.

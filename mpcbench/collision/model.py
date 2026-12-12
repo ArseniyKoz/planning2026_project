@@ -40,13 +40,15 @@ class Model:
         coefficients = []
         for obstacle in case.obstacles:
             radius = case.robot_radius + obstacle.radius + case.margin
-            centers = obstacle.centers - case.p0
-            for k, normal in enumerate(obstacle.normals):
+            for k, normal, start, end in obstacle.pieces():
                 q0 = normal @ p[k]
-                q0[-1] = normal @ (p[k, :, -1] - centers[k]) - radius
-                q1 = h * (normal @ v[k])
-                q1[-1] -= normal @ (obstacle.centers[k + 1] - obstacle.centers[k])
-                q2 = (h * h / 2) * (normal @ u[k])
+                q0[-1] = normal @ (p[k, :, -1] - (start - case.p0)) - radius
+                if end is None:
+                    q1, q2 = np.zeros_like(q0), np.zeros_like(q0)
+                else:
+                    q1 = h * (normal @ v[k])
+                    q1[-1] -= normal @ (end - start)
+                    q2 = (h * h / 2) * (normal @ u[k])
                 coefficients.append((q0, q1, q2))
         self.pairs = np.asarray(coefficients, dtype=dtype).reshape(-1, 3, self.dim + 1)
         self._padded_objective = None
