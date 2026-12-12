@@ -74,9 +74,16 @@ def read_case(data):
         raise ValueError(f"{name}: the horizon must be positive")
     obstacles = []
     for raw in data["obstacles"]:
-        normals = vector_data(raw["normals"], (n, 2), "normals")
-        if np.max(np.abs(np.linalg.norm(normals, axis=1) - 1)) > 1e-12:
+        normals = vector_data(raw["normals"], (n, 2), "normals").copy()
+        lengths = np.linalg.norm(normals, axis=1)
+        if np.max(np.abs(lengths - 1)) > 1e-12:
             raise ValueError(f"{name}: each separation normal must be a unit vector")
+        # A supplied unit direction may round outwards. Freeze it just inside
+        # the unit disk before handing exactly the same normal to every method.
+        eps = np.finfo(float).eps
+        for i in np.flatnonzero(lengths >= 1 - 4*eps):
+            if sum(Fraction(float(x))**2 for x in normals[i]) > 1:
+                normals[i] *= (1 - 4*eps) / lengths[i]
         obstacles.append(Obstacle(number(raw["radius"], "radius"),
                                   vector_data(raw["centers"], (n + 1, 2), "centers"), normals))
     return Case(
@@ -134,8 +141,9 @@ def read_scene(raw):
         raise ValueError("unexpected source tracks for an empty obstacle set")
     truth = vector_data(raw["truth"], (len(radii), total + 1, 2), "truth") if radii else np.empty((0, total+1, 2))
     origin = raw["origin"]
-    if not all(isinstance(origin[k], str) and origin[k] for k in ("group", "family", "source")):
-        raise ValueError("each scene needs source, family and group identifiers")
+    if not isinstance(origin, dict) or not all(isinstance(origin.get(k), str) and origin[k]
+                                                for k in ("group", "family", "source", "interaction")):
+        raise ValueError("each scene needs source, family, group and interaction labels")
     windows = []
     for k, update in enumerate(raw["updates"]):
         obstacles = [dict(radius=r, centers=c, normals=n) for r, c, n in
@@ -144,6 +152,8 @@ def read_scene(raw):
         for j, obstacle in enumerate(case.obstacles):
             if not np.allclose(obstacle.centers[0], truth[j, k], rtol=0, atol=1e-8):
                 raise ValueError(f"{case.id}: forecast starts at a different observed position")
+            if raw["forecast"] == "recorded" and not np.allclose(obstacle.centers, truth[j, k:k+h+1], rtol=0, atol=1e-8):
+                raise ValueError(f"{case.id}: recorded forecast differs from source knots")
         windows.append(case)
     return Scene(raw["id"], dict(origin, **nominal_encounters(windows[0])), raw["forecast"], tuple(windows), truth)
 

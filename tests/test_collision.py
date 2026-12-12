@@ -100,6 +100,16 @@ class CollisionTests(unittest.TestCase):
                     self.assertEqual(len(s.origin["homography_sha256"]), 64)
         self.assertEqual(len(groups), 625)
 
+    def test_custom_normals_cannot_overstate_euclidean_clearance(self):
+        raw = suite("smoke")[0]["scenes"][0]
+        raw["updates"][0]["normals"][0][0] = [.6, .8]
+        unit = read_scene(raw).windows[0].rational().obstacles[0].normals[0]
+        self.assertLessEqual(unit @ unit, 1)
+        np.testing.assert_allclose(np.asarray(unit, float), [.6, .8], atol=2e-15, rtol=0)
+        raw["truth"][0][-1] = [1., 0.]
+        with self.assertRaisesRegex(ValueError, "recorded forecast"):
+            read_scene(raw)
+
     def test_positions_against_pinned_native_and_bev_frames(self):
         _, heldout = suite("heldout")
         for sid, frame, neighbor, xy in (
