@@ -8,6 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
+from mpcbench.__main__ import catalog_paths
 from mpcbench.api import Decision, Observation
 from mpcbench.baselines import LinearMPC
 from mpcbench.report import ROOT, pair_with_baseline
@@ -170,6 +171,17 @@ class BenchmarkTests(unittest.TestCase):
             self.assertEqual(rows["broken"]["status"], "failed")
             self.assertIn("bad setup", rows["broken"]["error"])
             self.assertEqual(rows["broken"]["paired_speedup"], "")
+
+    def test_empty_catalog_cannot_silently_run_just_the_baselines(self):
+        with tempfile.TemporaryDirectory() as folder:
+            catalog = Path(folder) / "methods"
+            with self.assertRaisesRegex(ValueError, "does not exist"):
+                catalog_paths(catalog)
+            catalog.mkdir()
+            (catalog / "README.md").touch()
+            (catalog / "__init__.py").touch()
+            with self.assertRaisesRegex(ValueError, "no methods"):
+                catalog_paths(catalog)
 
     def test_catalog_loads_each_teams_private_solver(self):
         with tempfile.TemporaryDirectory() as folder:
