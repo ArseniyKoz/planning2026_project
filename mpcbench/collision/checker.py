@@ -101,18 +101,38 @@ class BoundChecker:
         self.exact = Model(exact_case)
         self.tol = tolerances
 
-    def lower(self, worst_times):
+    def lower(self, worst_times, target=None):
         # Any sample gives a valid relaxation. Dyadic samples avoid growing
         # denominators when unrelated recorded directions are combined.
-        samples = [(i, s) for i, t in enumerate(worst_times) for s in sorted({0, Fraction(float(t)), 1})]
-        rows = self.exact.linear_rows(samples, accel_tol=self.tol.accel, speed_tol=self.tol.speed,
+        samples = {(i, s) for i, t in enumerate(worst_times) for s in (0, Fraction(float(t)), 1)}
+        best = Fraction(0)
+        for _ in range(5):
+            bound, anchor = self._support_bound(samples)
+            best = max(best, bound)
+            if target is None or best >= target or anchor is None:
+                break
+            # The relaxation can have a different worst time to the incumbent.
+            # Add only necessary cuts; a primal relaxation value is never used as L.
+            coefficients = self.numeric.pairs @ np.r_[anchor, 1.]
+            cuts = set()
+            for i, (q0, q1, q2) in enumerate(coefficients):
+                value, time = minimum_quadratic(q0, q1, q2)
+                if value < -float(self.tol.clearance) - 1e-10:
+                    cuts.add((i, Fraction(float(time))))
+            if not cuts - samples:
+                break
+            samples.update(cuts)
+        return best
+
+    def _support_bound(self, samples):
+        rows = self.exact.linear_rows(sorted(samples), accel_tol=self.tol.accel, speed_tol=self.tol.speed,
                                      clearance_tol=self.tol.clearance)
         guide = optimize(self.numeric, rows, verification=True)
         # The cost is a sum of squares. Zero remains valid if the QP gives no usable guide.
         if str(guide.status) not in {"Solved", "AlmostSolved"}:
-            return Fraction(0)
+            return Fraction(0), None
         if not np.isfinite(guide.x).all() or not np.isfinite(guide.z).all():
-            return Fraction(0)
+            return Fraction(0), None
         anchor = rational_array(guide.x)
         weights = rational_array(np.maximum(guide.z, 0))
         value, gradient = self.exact.cost_and_gradient(anchor)
@@ -120,7 +140,7 @@ class BoundChecker:
         slope = gradient - rows[:, :-1].T @ weights
         radius = self.exact.case.max_accel + self.tol.accel
         bound = value - weights @ constraint_at_anchor - slope @ anchor - radius * sum(abs(slope))
-        return max(Fraction(0), bound)
+        return bound, np.asarray(guide.x)
 
     def proves_infeasible(self):
         """A nonnegative combination of necessary cuts is negative on the entire control box."""

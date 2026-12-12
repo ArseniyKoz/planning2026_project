@@ -47,10 +47,13 @@ def summarize(trials):
         if (not r["error"] and not ref["error"] and r["first_gap_ms"] is not None
                 and ref["first_gap_ms"] is not None and r["first_gap_ms"] > 0):
             r["paired_gap_speedup"] = ref["first_gap_ms"] / r["first_gap_ms"]
-        for src, family in (("*", "*"), (r["source"], "*"), (r["source"], r["family"])):
-            groups[src, family, r["method"]].append(r)
+        views = (("all", "*", "*", "*"), ("source", r["source"], "*", "*"),
+                 ("family", r["source"], r["family"], "*"),
+                 ("encounter", "*", "*", r["interaction"]), ("exposure", "*", "*", r["exposure"]))
+        for view in views:
+            groups[*view, r["method"]].append(r)
     out = []
-    for (source, family, method), rows in sorted(groups.items()):
+    for (scope, source, family, regime, method), rows in sorted(groups.items()):
         by_scene = defaultdict(list)
         for r in rows:
             by_scene[r["group"]].append(r)
@@ -69,7 +72,7 @@ def summarize(trials):
         sl, sh = rate_interval(success, strata)
         dl, dh = interval(difference, strata, np.mean)
         rl, rh = interval(speeds, paired_strata, np.median)
-        item = dict(source=source, family=family, method=method, scenes=len(by_scene), trials=len(rows),
+        item = dict(scope=scope, source=source, family=family, regime=regime, method=method, scenes=len(by_scene), trials=len(rows),
                     feasible=sum(r["first_feasible_ms"] is not None for r in rows),
                     at_gap=sum(r["outcome"] == "certified_gap" for r in rows),
                     witnessed_feasible_scenes=len({r["group"] for r in rows if r["case_status"] == "witnessed_feasible"}),

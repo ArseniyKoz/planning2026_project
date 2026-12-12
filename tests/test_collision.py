@@ -100,6 +100,16 @@ class CollisionTests(unittest.TestCase):
                     self.assertEqual(len(s.origin["homography_sha256"]), 64)
         self.assertEqual(len(groups), 625)
 
+    def test_positions_against_pinned_native_and_bev_frames(self):
+        _, heldout = suite("heldout")
+        for sid, frame, neighbor, xy in (
+            ("navground-cross-01000", 605, "9", [.5085864365100861, .2291984260082245]),
+            ("acme-gmu-engr_elev_1", 3695, "human83", [2.7789252845668653, .5186419659041948]),
+        ):
+            scene = next(s for s in heldout if s.id == sid)
+            self.assertEqual((scene.origin["frame"], scene.origin["neighbors"][0]), (frame, neighbor))
+            np.testing.assert_allclose(scene.truth[0, 0], xy, rtol=0, atol=6e-9)
+
     def test_revised_forecast_is_judged_against_actual_motion(self):
         import io
         scene = read_scene(dict(id="crosses", horizon=1, dt=.5, p0=[0, 0], v0=[0, 0], reference=[[0, 0]],
@@ -120,6 +130,11 @@ class CollisionTests(unittest.TestCase):
         _, hold = suite("heldout")
         impossible = next(s.windows[0] for s in hold if s.id == "navground-cross-01106")
         self.assertTrue(BoundChecker(impossible, impossible.rational(), self.tol).proves_infeasible())
+        # A first relaxation can have a different worst time to the full SOC optimizer.
+        c = next(s.windows[0] for s in hold if s.id == "navground-cross-01219")
+        row, _, _ = trial(c, c.rational(), full_soc, self.tol, Fraction(".001"), 10000, 1)
+        self.assertEqual(row["outcome"], "certified_gap")
+        self.assertGreaterEqual(row["verification_qps"], 2)
         for scene in (self.smoke[1], self.smoke[2], self.smoke[3]):
             c = scene.windows[0]
             buf = []
@@ -152,7 +167,7 @@ class CollisionTests(unittest.TestCase):
                 else:
                     self.assertGreater(float(row["paired_gap_speedup"]), 0)
             with (out / "summary.csv").open(newline="", encoding="utf-8") as f:
-                summary = next(r for r in csv.DictReader(f) if r["source"] == "*" and r["method"] == "participant")
+                summary = next(r for r in csv.DictReader(f) if r["scope"] == "all" and r["method"] == "participant")
             self.assertEqual((summary["scenes"], summary["paired_trials"]), ("1", "2"))
             self.assertEqual(summary["speedup_ci_low"], "")
         low, high = rate_interval([1]*20, ["family"]*20)

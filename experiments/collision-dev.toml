@@ -1,4 +1,4 @@
-description = "Отладка fixed-normal MPC на сценах с движущимися дисками"
+description = "Отладка MPC с фиксированными нормалями на 70 сценах с движущимися дисками"
 task = "collision"
 suite = "data/collision/dev.json.gz"
 methods_dir = "../methods"

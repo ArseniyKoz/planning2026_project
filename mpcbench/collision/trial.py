@@ -71,7 +71,7 @@ def trial(case, exact_case, solve, tol, epsilon, deadline_ms, seed):
             if upper - lower > epsilon:
                 if verifier is None:
                     verifier = BoundChecker(case, exact_case, tol)
-                lower = max(lower, verifier.lower(result.worst_times))
+                lower = max(lower, verifier.lower(result.worst_times, target=upper-epsilon))
             if lower > upper:
                 raise CertificateError("verified lower bound exceeds the verified candidate cost")
             event.update(U=outward(upper, True), L=outward(lower, False), bound_checked_ms=elapsed())

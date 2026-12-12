@@ -1,4 +1,4 @@
-description = "Основное сравнение из proposal: одинаковые прогнозы, нормали и точность"
+description = "Время до непрерывной допустимости и заданной точности на 555 отложенных сценах"
 task = "collision"
 suite = "data/collision/heldout.json.gz"
 methods_dir = "../methods"

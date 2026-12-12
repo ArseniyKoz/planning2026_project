@@ -53,7 +53,8 @@ def evaluate_scene(scene, mode, method, solve, tol, epsilon, budget, repeat, see
                    family=scene.origin["family"], interaction=scene.origin["interaction"], forecast=scene.forecast,
                    exposure=scene.origin["exposure"], nominal_near_pairs=scene.origin["near_pairs"],
                    method=method, mode=mode, repeat=repeat, step=k, seed=seed+k,
-                   horizon=case.horizon, dt=case.dt, obstacles=len(case.obstacles))
+                   horizon=case.horizon, dt=case.dt, obstacles=len(case.obstacles), margin_m=case.margin,
+                   max_accel_mps2=case.max_accel, robot_radius_m=case.robot_radius)
         record = {"scenario": scene.id, "mode": mode, "method": method, "repeat": repeat, "step": k,
                   "p0": position.tolist(), "v0": velocity.tolist(), "events": events}
         records.append(row)
@@ -156,7 +157,7 @@ def run(config, recipe, out, listing, thread_vars):
         write_csv(out / "summary.csv", stats)
         print("method                 feasible     at epsilon      rejected between nodes (scenes)")
         for r in stats:
-            if r["source"] == r["family"] == "*":
+            if r["scope"] == "all":
                 print(f"{r['method']:<19} {r['feasible']:>6}/{r['trials']:<6} {r['at_gap']:>5}/{r['trials']:<6}"
                       f" {r['rejected_between_node_scenes']:>8}")
     if navigation:
