@@ -1,0 +1,7 @@
+description = "Время до непрерывной допустимости и заданной точности на 555 отложенных сценах"
+task = "collision"
+suite = "data/collision/heldout.json.gz"
+methods_dir = "../methods"
+mode = "replay"
+repeat = 3
+epsilon = 0.001

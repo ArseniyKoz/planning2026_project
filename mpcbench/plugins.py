@@ -65,7 +65,7 @@ def _legacy_import_roots(files):
     return sorted(needed)
 
 
-def load_plugin(entry, source, fingerprint):
+def load_plugin(entry, source, fingerprint, hook="create_controller"):
     if _PackageImports not in sys.meta_path:
         sys.meta_path.insert(0, _PackageImports)
     name = "mpcbench_plugin_" + digest(str(entry) + fingerprint)
@@ -75,19 +75,21 @@ def load_plugin(entry, source, fingerprint):
     module = importlib.util.module_from_spec(spec)
     sys.modules[name] = module
     exec(compile(source, str(entry), "exec"), module.__dict__)
-    factory = getattr(module, "create_controller", None)
+    factory = getattr(module, hook, None)
     if not callable(factory):
-        raise ValueError(f"{entry.name} must export create_controller(model, rng)")
+        if any(callable(getattr(module, key, None)) for key in ("create_controller", "solve_collision") if key != hook):
+            return None  # a valid method for the other experiment type
+        raise ValueError(f"{entry.name} must export {hook}")
     return factory
 
 
 def _failed_factory(message):
-    def create_controller(model, rng):
+    def create_controller(*args):
         raise RuntimeError(message)
     return create_controller
 
 
-def controllers(config):
+def controllers(config, *, builtins=METHODS, baseline=BASELINE, defaults=None, hook="create_controller"):
     paths = list(config.plugins)
     if config.methods_dir is not None:
         paths.extend(catalog_paths(config.methods_dir))
@@ -97,17 +99,17 @@ def controllers(config):
             path = ROOT / "methods" / "every_other_step"
         entry = (path / "__init__.py" if path.is_dir() else path).resolve()
         name = entry.parent.name if entry.name == "__init__.py" else entry.stem
-        if name in METHODS or name in entries:
+        if name in builtins or name in entries:
             raise ValueError(f"duplicate method name: {name}")
         if not entry.is_file():
             raise ValueError(f"missing method entry point: {entry}")
         entries[name] = entry
 
-    available = METHODS.keys() | entries.keys()
-    selected = set(config.methods) | {BASELINE} if config.methods else available
+    available = builtins.keys() | entries.keys()
+    selected = set(config.methods) | {baseline} if config.methods else set(defaults or builtins) | entries.keys()
     if selected - available:
         raise ValueError(f"unknown methods {sorted(selected - available)}; available: {sorted(available)}")
-    methods = {name: fn for name, fn in METHODS.items() if name in selected}
+    methods = {name: fn for name, fn in builtins.items() if name in selected}
     entries = {name: path for name, path in entries.items() if name in selected}
     for root in _legacy_import_roots([p for p in entries.values() if p.name != "__init__.py"]):
         if str(root) not in sys.path:
@@ -120,9 +122,15 @@ def controllers(config):
         if package:
             info["package_sha256"] = source_tree_hash(entry.parent)
         try:
-            methods[name] = load_plugin(entry, source, info.get("package_sha256", info["sha256"]))
+            factory = load_plugin(entry, source, info.get("package_sha256", info["sha256"]), hook)
         except (Exception, SystemExit) as exc:
             info["load_error"] = f"plugin load: {type(exc).__name__}: {exc}"
-            methods[name] = _failed_factory(info["load_error"])
+            factory = _failed_factory(info["load_error"])
+        if factory is None:
+            explicit = {p.resolve() for p in config.plugins}
+            if name in config.methods or entry in explicit or entry.parent in explicit:
+                raise ValueError(f"{name} belongs to another task; this experiment needs {hook}")
+            continue
+        methods[name] = factory
         metadata[name] = info
     return methods, metadata

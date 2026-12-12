@@ -1,6 +1,6 @@
 [project]
 name = "mpc-compute-bench"
-version = "0.2.0"
+version = "0.3.0"
 description = "Local benchmark for the computation and control quality of MPC methods"
 requires-python = ">=3.11,<3.14"
 dependencies = [

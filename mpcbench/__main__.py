@@ -29,15 +29,19 @@ def parser():
     p = argparse.ArgumentParser(description="Compare MPC computation and control quality.",
                                 argument_default=argparse.SUPPRESS)
     p.add_argument("--experiment", help="experiment name or path to a TOML file")
+    p.add_argument("--task", choices=("control", "collision"), help="task type, normally set in the experiment")
+    p.add_argument("--epsilon", type=float, help="absolute objective gap for fixed-normal collision MPC")
     p.add_argument("--list-experiments", action="store_true", help="show the named experiments and exit")
     p.add_argument("--list-scenarios", action="store_true", help="show matching scenario IDs and sizes and exit")
     p.add_argument("--suite", type=Path, help="override the scenario JSON")
     p.add_argument("--scenario", dest="scenarios", action="append", help="select scenario ID (repeatable)")
     p.add_argument("--source", dest="sources", action="append", help="select dataset source (repeatable)")
+    p.add_argument("--family", dest="families", action="append", help="select scenario family (repeatable)")
+    p.add_argument("--encounter", dest="encounters", action="append", help="collision interaction label (repeatable)")
     p.add_argument("--mode", choices=("both", "replay", "closed-loop"))
     p.add_argument("--plugin", dest="plugins", type=Path, action="append", help="controller file or package (repeatable)")
     p.add_argument("--methods-dir", type=Path, help="discover controllers in this directory")
-    p.add_argument("--method", dest="methods", action="append", help="select method by name; mpc-warm is included")
+    p.add_argument("--method", dest="methods", action="append", help="select method by name; the task reference is included")
     p.add_argument("--repeat", type=int, help="timing repeats on the same inputs and algorithm seed")
     p.add_argument("--seed", type=int, help="algorithm seed")
     p.add_argument("--order-seed", type=int, help="seed for execution order (defaults to --seed)")
@@ -55,6 +59,11 @@ def select_cases(config):
         if set(config.sources) - available:
             raise ValueError(f"unknown source; available in this suite: {sorted(available)}")
         cases = [s for s in cases if origins.get(s.id, {}).get("source") in config.sources]
+    if config.families:
+        available = {origins.get(s.id, {}).get("family") for s in cases} - {None}
+        if set(config.families) - available:
+            raise ValueError(f"unknown family; available: {sorted(available)}")
+        cases = [s for s in cases if origins.get(s.id, {}).get("family") in config.families]
     if config.scenarios:
         unknown = set(config.scenarios) - {s.id for s in cases}
         if unknown:
@@ -88,6 +97,8 @@ def print_results(rows, by_scenario):
 def main(argv=None):
     p = parser()
     options = vars(p.parse_args(argv))
+    if not options:
+        options["experiment"] = "collision-smoke"
     if options.pop("list_experiments", False):
         invalid = False
         for path in sorted(EXPERIMENTS.glob("*.toml")):
@@ -108,6 +119,10 @@ def main(argv=None):
             config, recipe, _ = read_experiment(experiment_name)
         config = replace(config, **options)
         config.validate()
+        if config.task == "collision":
+            from .collision.benchmark import run as run_collision
+
+            return run_collision(config, recipe, out, list_scenarios, THREAD_VARS)
         suite, cases, origins = select_cases(config)
         if list_scenarios:
             for case in cases:

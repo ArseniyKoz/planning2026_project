@@ -1,0 +1,7 @@
+description = "Отладка MPC с фиксированными нормалями на 70 сценах с движущимися дисками"
+task = "collision"
+suite = "data/collision/dev.json.gz"
+methods_dir = "../methods"
+mode = "replay"
+repeat = 1
+epsilon = 0.001
