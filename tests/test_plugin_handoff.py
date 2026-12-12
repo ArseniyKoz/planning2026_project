@@ -141,6 +141,7 @@ class PluginHandoffTests(unittest.TestCase):
         with TemporaryDirectory() as folder:
             root = Path(folder)
             (root / "shape.py").write_text("def solve_collision(c,e,r): e([0, 0])\n", encoding="utf-8")
+            (root / "returned_plan.py").write_text("def solve_collision(c,e,r): return [[4., 0.]]\n", encoding="utf-8")
             (root / "missing.py").write_text("from .missing_handoff_solver import solve\n", encoding="utf-8")
             (root / "crash.py").write_text("def solve_collision(c,e,r): raise ValueError('bad solve')\n",
                                           encoding="utf-8")
@@ -148,7 +149,7 @@ class PluginHandoffTests(unittest.TestCase):
             run = subprocess.run(
                 [sys.executable, "-m", "mpcbench", "--experiment", "collision-smoke",
                  "--scenario", "analytic-midstep", "--methods-dir", str(root), "--method", "shape",
-                 "--method", "missing", "--method", "crash", "--out", str(out)],
+                 "--method", "missing", "--method", "crash", "--method", "returned_plan", "--out", str(out)],
                 cwd=ROOT, text=True, capture_output=True, timeout=60,
             )
             self.assertEqual(run.returncode, 1, run.stderr)
@@ -157,7 +158,7 @@ class PluginHandoffTests(unittest.TestCase):
                 rows = {r["method"]: r for r in csv.DictReader(file)}
             self.assertEqual(rows["full-soc"]["outcome"], "certified_gap")
             for name, reason in (("shape", "shape (1, 2)"), ("missing", "missing_handoff_solver"),
-                                 ("crash", "bad solve")):
+                                 ("crash", "bad solve"), ("returned_plan", "Submit candidates with emit")):
                 self.assertIn(f"{name} failed on analytic-midstep", run.stderr)
                 self.assertIn(reason, run.stderr)
                 self.assertIn(reason, rows[name]["error"])

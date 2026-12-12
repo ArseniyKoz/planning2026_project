@@ -93,7 +93,8 @@ def trial(case, exact_case, solve, tol, epsilon, deadline_ms, seed):
     try:
         result = solve(supplied, emit, rng)
         if result is not None and not isinstance(result, str):
-            if inspect.isawaitable(result) or inspect.isasyncgen(result) or inspect.isgenerator(result):
+            returned_plan = not events and isinstance(result, (np.ndarray, list, tuple, dict))
+            if returned_plan or inspect.isawaitable(result) or inspect.isasyncgen(result) or inspect.isgenerator(result):
                 if inspect.iscoroutine(result) and inspect.getcoroutinestate(result) == inspect.CORO_CREATED:
                     result.close()
                 raise TypeError(f"solve_collision returned {type(result).__name__}. "
