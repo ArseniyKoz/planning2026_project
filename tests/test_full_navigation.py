@@ -276,3 +276,38 @@ class FullNavigationTests(unittest.TestCase):
             rec.case(rec.by_actor["ego"][0], -1, 2)
         rec = Recording(row, data, np.diag([2.0, 2.0, 1.0]))
         np.testing.assert_array_equal(rec.by_actor["gapped"][0].xy, [[16.0, 2.0]])
+
+    def test_partial_calibration_cannot_create_metric_intervals(self):
+        row, data = fixture(calibrated=False)
+        # At x=0 the denominator is zero. Keep the original data and report unprojectable poses.
+        h = np.array([[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]])
+        rec = Recording(row, data, h)
+        self.assertEqual(rec.by_actor["ego"], [])
+        self.assertEqual(rec.coverage()["usable_metric_intervals"], 1)
+        self.assertEqual(rec.coverage()["observed_positions"], 10)
+
+    def test_witness_is_shared_across_timing_repeats(self):
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.executescript(full_run.SCHEMA)
+            for rep, method, upper, outcome in (
+                (1, "full-soc", None, "reported_infeasible"),
+                (2, "candidate", 0.0, "certified_gap"),
+            ):
+                status = "witnessed_feasible" if upper is not None else "unresolved"
+                db.execute(
+                    """INSERT INTO trials (recording,ego,segment,frame,mode,method,repeat,U,outcome,case_status,data)
+                              VALUES ('r','a',0,3,'replay',?,?,?,?,?,?)""",
+                    (
+                        method,
+                        rep,
+                        upper,
+                        outcome,
+                        status,
+                        json.dumps({"method_status": "infeasible" if upper is None else "Solved"}),
+                    ),
+                )
+            full_run.reconcile_replays(db, "r", "a", 0)
+            self.assertEqual(
+                db.execute("SELECT outcome,case_status FROM trials WHERE method='full-soc'").fetchone(),
+                ("false_infeasible", "witnessed_feasible"),
+            )

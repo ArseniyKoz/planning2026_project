@@ -8,7 +8,7 @@ def solve_collision(case, emit, rng):
     return "finished"
 ```
 
-Для проверки своего метода используйте `--experiment collision-dev --method <имя>`. Для общего прогона после слияния pull request в `main` используйте `--experiment collision-heldout`. Эталон `full-soc` входит в сравнение автоматически.
+Для отладки используйте `--experiment collision-dev --method <имя>`. Для полного прогона после слияния pull request в `main` используйте `--experiment navigation-full`. Прежнюю таблицу по 555 локальным окнам воспроизводит `--experiment collision-heldout`. При выборе своего метода эталон `full-soc` входит в сравнение автоматически.
 
 Во время запуска `case.epsilon` задаёт целевой абсолютный разрыв по стоимости, `case.deadline_ms` — время на решение в миллисекундах, `case.tolerances` — допуски `clearance`, `speed` и `accel`. Значения ε и допусков представлены точными дробями, для численного решателя их можно преобразовать через `float()`.
 
@@ -47,12 +47,13 @@ def solve_collision(case, emit, rng):
 
 ## Автору общего прогона
 
-После слияния нужных pull request обновите ветку `main` на выбранной машине и запустите отложенный набор из корня клона.
+После слияния нужных pull request обновите ветку `main` на выбранной машине. В полном пресете 38 284 375 решений replay на метод за повтор. Для первого прогона на всей длительности одной записи укажите её ID. Уберите `--scenario`, когда нужен весь корпус.
 
 ```sh
 git switch main
 git pull --ff-only
-uv run --locked python -m mpcbench --experiment collision-heldout
+uv run --locked python -m mpcbench --experiment navigation-full --count
+uv run --locked python -m mpcbench --experiment navigation-full --scenario acme-gmu-engr_elev_6 --out results/elevator
 ```
 
 Стенд найдёт совместимые методы, добавит бейзлайны выбранного трека и выполнит сравнения последовательно. `results/<время>/summary.csv` содержит общую таблицу. В соседнем `manifest.json` сохраняются Git-коммит, список методов, хеши их Python-кода, параметры и сведения о машине. Для прежних контроллеров используется `--experiment heldout`.

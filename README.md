@@ -12,7 +12,7 @@ uv run --locked python -m mpcbench --experiment navigation-full --count
 uv run --locked python -m mpcbench --experiment navigation-full --prepare
 ```
 
-| Эксперимент | Группы | Что измеряет |
+| Эксперимент | Состав | Что измеряет |
 |---|---:|---|
 | `navigation-full` | 1 279 миров и видов камер | Каждый участник, каждый доступный нативный переход и все наблюдаемые соседи. По умолчанию replay с горизонтом до 32 шагов |
 | `collision-smoke` | 4 | Аналитический пример с нарушением между узлами и три сцены из dev |

@@ -74,6 +74,25 @@ def file_hash(path):
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
+def verify_originals(catalog, directory):
+    """Compare every original observation/calibration/YAML with its pinned source digest."""
+    expected = {}
+    for row in catalog["recordings"]:
+        if row["source"] == "navground":
+            expected[f"navground_examples_yaml/experiment/{row['family']}.yaml"] = row["source_sha256"]
+        else:
+            expected[row["source_path"]] = row["source_sha256"]
+            for kind in ("homography", "intrinsics"):
+                if path := row.get(kind + "_path"):
+                    expected[path] = row[kind + "_sha256"]
+    with zipfile.ZipFile(directory / catalog["originals"]["name"]) as archive:
+        for path, digest in expected.items():
+            with archive.open(path) as file:
+                if hashlib.file_digest(file, "sha256").hexdigest() != digest:
+                    raise ValueError(f"{path}: original source digest mismatch")
+    return len(expected)
+
+
 def prepare(catalog, rows, directory, originals=False):
     directory.mkdir(parents=True, exist_ok=True)
     needed = {r["pack"] for r in rows}

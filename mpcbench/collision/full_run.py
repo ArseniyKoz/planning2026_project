@@ -20,7 +20,15 @@ from .baselines import DEFAULTS, METHODS
 from .benchmark import classify_fixed
 from .model import SOLVER_SETTINGS
 from .problem import Tolerances
-from .recordings import Recording, apply_recorded, file_hash, load_catalog, prepare, select_recordings
+from .recordings import (
+    Recording,
+    apply_recorded,
+    file_hash,
+    load_catalog,
+    prepare,
+    select_recordings,
+    verify_originals,
+)
 from .trial import trial
 
 
@@ -486,7 +494,10 @@ def run(config, recipe, out, listing, options, thread_vars):
     prepare(cat, rows, directory, options.get("originals", False))
     inspected = {}
     if options.get("prepare") or options.get("audit") or options.get("originals"):
+        verified_originals = None
         if options.get("audit"):
+            if options.get("originals"):
+                verified_originals = verify_originals(cat, directory)
             for row in rows:
                 inspected[row["id"]] = Recording.load(row, directory, maps.get(row["id"])).coverage()
         if out is not None:
@@ -498,6 +509,7 @@ def run(config, recipe, out, listing, options, thread_vars):
                     state="complete",
                     operation="audit" if options.get("audit") else "prepare",
                     suite_sha256=file_hash(config.suite),
+                    verified_original_files=verified_originals,
                     sources=cat["sources"],
                     recordings=len(rows),
                     tracks=sum(r["tracks"] for r in rows),
