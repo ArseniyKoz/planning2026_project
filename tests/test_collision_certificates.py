@@ -2,6 +2,8 @@ import io
 import unittest
 from dataclasses import replace
 from fractions import Fraction
+from heapq import heappop, heappush
+from math import comb, sqrt
 from unittest.mock import patch
 
 import numpy as np
@@ -12,7 +14,48 @@ from mpcbench.collision.model import Model, optimize
 from mpcbench.collision.problem import rational_array, read_case, read_scene
 
 
+def distance_bounds(a, b, c):
+    """Bound min |a + bs + cs²| by subdividing its squared Bernstein polynomial."""
+    a, b, c = (rational_array(v) for v in (a, b, c))
+    control_points = (a, a + b / 2, a + b + c)
+    coefficients = tuple(
+        sum(comb(2, i) * comb(2, k - i) * (control_points[i] @ control_points[k - i])
+            for i in range(3) if 0 <= k - i <= 2) / comb(4, k)
+        for k in range(5)
+    )
+    best = min(coefficients[0], coefficients[-1])  # exact squared distance at a sampled point
+    queue = [(min(coefficients), coefficients)]
+    while True:
+        lower, row = heappop(queue)
+        lo, hi = sqrt(max(0, lower)), sqrt(best)
+        if hi - lo <= 2e-8:
+            return lo, hi
+        left, right = [row[0]], [row[-1]]
+        while len(row) > 1:
+            row = tuple((x + y) / 2 for x, y in zip(row, row[1:]))
+            left.append(row[0])
+            right.append(row[-1])
+        best = min(best, row[0])
+        for half in (tuple(left), tuple(reversed(right))):
+            heappush(queue, (min(half), half))
+
+
 class CollisionCertificateTests(unittest.TestCase):
+    def test_physical_minimum_against_independent_bernstein_bounds(self):
+        rng = np.random.default_rng(20261212)
+        for i in range(1200):
+            a, b, c = rng.normal(size=(3, 2))
+            if i % 3 == 0:
+                c *= 10. ** -rng.integers(1, 270)
+            if i % 12 == 0:
+                a = -rng.uniform(.01, .99) * b
+            radius = rng.uniform(0, .8)
+            low, high = distance_bounds(a, b, c)
+            actual = physical_clearance(a, b, c, radius) + radius
+            with self.subTest(path=i):
+                self.assertGreaterEqual(actual, low - 5e-14)
+                self.assertLessEqual(actual, high + 5e-14)
+
     def test_almost_straight_crossing(self):
         for curvature in (0., 1e-32, -1e-32, 1e-155):
             with self.subTest(curvature=curvature):
