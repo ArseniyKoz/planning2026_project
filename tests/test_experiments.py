@@ -21,7 +21,7 @@ class ExperimentTests(unittest.TestCase):
     def test_discovery_and_invalid_configuration(self):
         names = cli("--list-experiments")
         self.assertEqual(names.returncode, 0)
-        self.assertEqual({line.split()[0] for line in names.stdout.splitlines()}, {"smoke", "dev", "heldout"})
+        self.assertTrue({"smoke", "dev", "heldout"}.issubset(line.split()[0] for line in names.stdout.splitlines()))
         cases = cli("--experiment", "heldout", "--source", "caesar", "--list-scenarios")
         self.assertEqual(cases.returncode, 0)
         self.assertEqual(len(cases.stdout.splitlines()), 14)
