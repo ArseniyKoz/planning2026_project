@@ -19,14 +19,24 @@ class Experiment:
     methods: tuple[str, ...] = ()
     scenarios: tuple[str, ...] = ()
     sources: tuple[str, ...] = ()
+    families: tuple[str, ...] = ()
+    encounters: tuple[str, ...] = ()
     mode: str = "both"
     repeat: int = 3
     seed: int = 42
     order_seed: int | None = None
     horizon: int | None = None
     deadline_ms: float | None = None
+    task: str = "control"
+    epsilon: float = .001
 
     def validate(self):
+        if self.task not in ("control", "collision"):
+            raise ValueError("task must be control or collision")
+        if self.task == "control" and self.encounters:
+            raise ValueError("encounter filters apply to collision tasks")
+        if type(self.epsilon) not in (int, float) or not math.isfinite(self.epsilon) or self.epsilon < 0:
+            raise ValueError("epsilon must be finite and nonnegative")
         if self.mode not in ("both", "replay", "closed-loop"):
             raise ValueError("mode must be both, replay, or closed-loop")
         for key in ("repeat", "horizon"):
@@ -62,7 +72,7 @@ def read_experiment(name_or_path):
             if not isinstance(config[key], str) or not config[key]:
                 raise ValueError(f"{key} must be a path")
             config[key] = path.parent / config[key]
-    for key in ("plugins", "methods", "scenarios", "sources"):
+    for key in ("plugins", "methods", "scenarios", "sources", "families", "encounters"):
         if key in config:
             values = config[key]
             if not isinstance(values, list) or not all(isinstance(s, str) and s for s in values):

@@ -1,8 +1,20 @@
 # Куда отправлять методы
 
+Для основного эксперимента с препятствиями добавьте пакет `methods/<имя>/` с функцией `solve_collision(case, emit, rng)`. На входе один фиксированный горизонт, на выходе — кандидаты ускорений формы H × 2 в м/с². Функция `emit` возвращает `feasible`, `gap_met` и пары нарушений с моментами минимума. Каждую отправку оплачивает таймер метода. Для многомодульной реализации используйте относительные импорты внутри своего пакета. [Рабочий пример](adaptive_intervals/__init__.py) · [Поля задачи и сертификаты](../experiments/data/collision/README.md)
+
+```python
+def solve_collision(case, emit, rng):
+    emit(case.accel_reference.copy())
+    return "finished"
+```
+
+Для проверки своего метода используйте `--experiment collision-dev --method <имя>`. Для общего прогона после слияния pull request в `main` используйте `--experiment collision-heldout`. Эталон `full-soc` входит в сравнение автоматически.
+
+## Контроллеры линейного MPC
+
 Каждый метод живёт в собственной папке, например `methods/fast_mpc/`. Имя папки станет именем метода в отчёте. В `__init__.py` экспортируйте `create_controller(model, rng)`. Возвращённый объект реализует `act(observation)`. Вспомогательные файлы держите рядом и импортируйте относительно пакета, например `from .solver import solve`. Для однофайлового метода подойдёт и `methods/fast_mpc.py`. [Пример метода](every_other_step/__init__.py) · [Интерфейс и метрики](../README.md)
 
-## Участнику
+## Отправить изменения
 
 1. После получения доступа клонируйте репозиторий и создайте ветку своего метода.
 
@@ -12,11 +24,11 @@
    git switch -c method/fast_mpc
    ```
 
-2. Скопируйте папку `methods/every_other_step` в `methods/fast_mpc` и замените контроллер своим. Если методу нужна дополнительная библиотека, добавьте её через `uv add` и включите изменения `pyproject.toml` и `uv.lock` в тот же pull request.
+2. Для обхода препятствий скопируйте `methods/adaptive_intervals` в `methods/fast_mpc` и замените `solve_collision` своей реализацией. Для линейного управления шаблоном служит `methods/every_other_step`. Если методу нужна дополнительная библиотека, добавьте её через `uv add` и включите изменения `pyproject.toml` и `uv.lock` в тот же pull request.
 3. Проверьте свой метод на коротком эпизоде рядом с базовым MPC.
 
    ```sh
-   uv run --locked python -m mpcbench --experiment smoke --method fast_mpc --scenario cart-step-h8
+   uv run --locked python -m mpcbench --experiment collision-smoke --method fast_mpc
    ```
 
 4. Сохраните изменения и отправьте ветку. На GitHub откройте pull request из этой ветки в `main`.
@@ -34,10 +46,10 @@
 ```sh
 git switch main
 git pull --ff-only
-uv run --locked python -m mpcbench --experiment heldout
+uv run --locked python -m mpcbench --experiment collision-heldout
 ```
 
-Стенд найдёт все методы в каталоге, добавит `mpc-warm` и `mpc-cold` и выполнит сравнения последовательно. `results/<время>/summary.csv` содержит общую таблицу. В соседнем `manifest.json` сохраняются Git-коммит, список методов, хеши их Python-кода, параметры и сведения о машине.
+Стенд найдёт совместимые методы, добавит бейзлайны выбранного трека и выполнит сравнения последовательно. `results/<время>/summary.csv` содержит общую таблицу. В соседнем `manifest.json` сохраняются Git-коммит, список методов, хеши их Python-кода, параметры и сведения о машине. Для прежних контроллеров используется `--experiment heldout`.
 
 ## Контракт
 

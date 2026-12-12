@@ -1,0 +1,7 @@
+description = "Основное сравнение из proposal: одинаковые прогнозы, нормали и точность"
+task = "collision"
+suite = "data/collision/heldout.json.gz"
+methods_dir = "../methods"
+mode = "replay"
+repeat = 3
+epsilon = 0.001

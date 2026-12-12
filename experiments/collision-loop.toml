@@ -1,0 +1,7 @@
+description = "Парный локальный closed-loop с тремя решениями и обновлением прогнозов"
+task = "collision"
+suite = "data/collision/heldout.json.gz"
+methods_dir = "../methods"
+mode = "closed-loop"
+repeat = 1
+epsilon = 0.001

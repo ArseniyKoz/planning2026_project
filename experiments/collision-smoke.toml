@@ -1,0 +1,7 @@
+description = "Проверка зазора между узлами и примеры из двух источников"
+task = "collision"
+suite = "data/collision/smoke.json.gz"
+methods_dir = "../methods"
+mode = "replay"
+repeat = 1
+epsilon = 0.001
