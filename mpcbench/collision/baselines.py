@@ -21,43 +21,58 @@ def emit_solution(solution, case, emit):
     return status, None
 
 
-def full_soc(case, emit, rng=None):
-    model = Model(case)
-    pairs = range(len(model.pairs))
-    nominal = optimize(model, model.linear_rows(), exact_pairs=pairs)
-    nominal_status, feedback = emit_solution(nominal, case, emit)
-    if feedback is None and nominal_status in _CANDIDATE_STATUSES and np.isfinite(nominal.x[:model.dim]).all():
-        return nominal_status  # A collector such as list.append supplies no feedback.
-    if feedback is not None and feedback.gap_met:
-        return nominal_status
-    nominal_feasible = feedback is not None and feedback.feasible
+def _tolerance_bounds(case, inset=0.):
     tolerance = case.tolerances
+    return dict(accel_tol=max(0., float(tolerance.accel) - inset),
+                speed_tol=max(0., float(tolerance.speed) - inset),
+                clearance_tol=max(0., float(tolerance.clearance) - inset))
+
+
+def _exact_with_tolerances(model, emit, has_incumbent, checked=None):
+    case = model.case
 
     def relaxed(inset):
-        rows = model.linear_rows(accel_tol=max(0., float(tolerance.accel) - inset),
-                                 speed_tol=max(0., float(tolerance.speed) - inset))
-        return optimize(model, rows, exact_pairs=pairs, clearance_tol=max(0., float(tolerance.clearance) - inset))
+        bounds = _tolerance_bounds(case, inset)
+        return optimize(model, model.linear_rows(**bounds), exact_pairs=range(len(model.pairs)),
+                        clearance_tol=bounds["clearance_tol"])
 
-    answer = relaxed(0.)
-    status, feedback = emit_solution(answer, case, emit)
-    if feedback is None or feedback.feasible:
-        if status == "infeasible" and nominal_feasible:
-            return nominal_status
+    if checked is None:
+        answer = relaxed(0.)
+        status, feedback = emit_solution(answer, case, emit)
+    else:
+        answer, status, feedback = checked
+    if feedback is None:
+        return "gap_not_certified" if has_incumbent else status
+    if feedback.gap_met:
         return status
+    has_incumbent |= feedback.feasible
 
     # An active relaxed constraint can round just outside the rational check.
     # Move one numerical residual inside to obtain another primal candidate.
     inset = max(8 * np.finfo(float).eps, answer.r_prim)
     status, feedback = emit_solution(relaxed(inset), case, emit)
-    if feedback is not None and feedback.feasible:
+    if feedback is not None and feedback.gap_met:
         return status
     # Failure of the tightened solve cannot establish infeasibility of the full set.
-    return nominal_status if nominal_feasible else "numerical_rejection"
+    if feedback is not None:
+        has_incumbent |= feedback.feasible
+    return "gap_not_certified" if has_incumbent else "numerical_rejection"
 
 
-def grid_rows(model, ordinary, pieces, safe):
+def full_soc(case, emit, rng=None):
+    model = Model(case)
+    nominal = optimize(model, model.linear_rows(), exact_pairs=range(len(model.pairs)))
+    status, feedback = emit_solution(nominal, case, emit)
+    if feedback is None and status in _CANDIDATE_STATUSES and np.isfinite(nominal.x[:model.dim]).all():
+        return status  # A collector such as list.append supplies no feedback.
+    if feedback is not None and feedback.gap_met:
+        return status
+    return _exact_with_tolerances(model, emit, feedback is not None and feedback.feasible)
+
+
+def grid_rows(model, ordinary, pieces, safe, **bounds):
     samples = [(i, j / pieces) for i in ordinary for j in range(pieces + 1)]
-    rows = model.linear_rows(samples)
+    rows = model.linear_rows(samples, **bounds)
     if safe and samples:
         # On each subinterval endpoints also need q >= c2 * (1/pieces)^2 / 4.
         curvature = np.stack([model.pairs[i, 2] for i, _ in samples])
@@ -91,21 +106,41 @@ def promotion(case, emit, rng=None, *, threshold=1, two_sided=False):
     model = Model(case)
     pairs = set(range(len(model.pairs)))
     exact, extra, seen = set(), set(), set()
-    for _ in range(2 * len(pairs) + 1):
+    bounds = {}
+    has_incumbent = False
+    # Each round promotes or marks a new pair, apart from one switch to the declared tolerances.
+    for _ in range(2 * len(pairs) + 2):
         ordinary = sorted(pairs - exact)
         samples = [(i, t) for i in ordinary for t in (0., 1.)] + sorted(extra)
-        answer = optimize(model, model.linear_rows(samples), exact_pairs=exact)
+        answer = optimize(model, model.linear_rows(samples, **bounds), exact_pairs=exact,
+                          clearance_tol=bounds.get("clearance_tol", 0.))
         status, feedback = emit_solution(answer, case, emit)
-        if feedback is None or feedback.feasible:
+        violated = set()
+        if feedback is not None:
+            if feedback.gap_met:
+                return status
+            has_incumbent |= feedback.feasible
+            violated = {i for i, _ in feedback.violations} - exact
+        elif status != "infeasible":
             return status
-        violated = {i for i, _ in feedback.violations} - exact
         if not violated:
-            return "numerical_rejection"
+            if not bounds:
+                # A nominal optimum or infeasibility does not settle the tolerance-defined problem.
+                bounds = _tolerance_bounds(case)
+                continue
+            if status == "infeasible" and not has_incumbent:
+                return status
+            # No new cut is available. Count an exact numerical recovery before reporting a missing gap.
+            checked = (answer, status, feedback) if exact == pairs else None
+            return _exact_with_tolerances(model, emit, has_incumbent, checked)
         if two_sided:
-            inner = optimize(model, grid_rows(model, ordinary, 1, True), exact_pairs=exact)
+            inner = optimize(model, grid_rows(model, ordinary, 1, True, **bounds), exact_pairs=exact,
+                             clearance_tol=bounds.get("clearance_tol", 0.))
             _, incumbent = emit_solution(inner, case, emit)
-            if incumbent is not None and incumbent.gap_met:
-                return "inner_gap"
+            if incumbent is not None:
+                has_incumbent |= incumbent.feasible
+                if incumbent.gap_met:
+                    return "inner_gap"
         promote = violated if threshold == 1 else violated & seen
         seen.update(violated)
         exact.update(promote)

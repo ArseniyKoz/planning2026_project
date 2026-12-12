@@ -22,6 +22,19 @@ def overall(rows, method):
 
 
 class CollisionStatisticsTests(unittest.TestCase):
+    def test_certified_by_deadline_counts_only_timely_error_free_attempts(self):
+        for timings, expected in (([10., 110., 110.], 1), ([105., 105., 10.], 0), ([100., 110., 10.], 1)):
+            with self.subTest(timings=timings):
+                rows = []
+                for i, time in enumerate(timings):
+                    rows.append(replay_row("full-soc", str(i)))
+                    rows.append(replay_row("candidate", str(i), gap_ms=time, miss_gap_deadline=time > 100,
+                                           error="late failure" if i == 2 else None,
+                                           outcome="error" if i == 2 else "certified_gap"))
+                summary = overall(rows, "candidate")
+                self.assertEqual(summary["at_gap"], 2)
+                self.assertEqual(summary["certified_by_deadline"], expected)
+
     def test_paired_difference_covers_rare_discordance(self):
         bounds = paired_difference([0] * 19 + [1], False)
         self.assertLess(bounds["delta_ci_low"], 0.)

@@ -10,7 +10,10 @@ import unittest
 import zipfile
 from contextlib import closing, redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
+from mpcbench.__main__ import main
+from mpcbench.collision import full_report
 from mpcbench.collision.full_report import export_summary, show_status
 from mpcbench.collision.full_run import SCHEMA
 from mpcbench.collision.recordings import Recording, load_catalog, verify_pack_inventory
@@ -56,7 +59,8 @@ class NavigationReportsTests(unittest.TestCase):
                     verification_qps=3,
                     max_exact_pairs=7,
                     miss_feasible_deadline=feasible is None,
-                    miss_gap_deadline=gap is None,
+                    miss_gap_deadline=gap is None or gap > 6.,
+                    deadline_ms=6.,
                 )
                 sql = """INSERT INTO trials (recording,ego,segment,frame,mode,method,repeat,horizon,
                          neighbors,pairs,outcome,case_status,U,first_feasible_ms,first_gap_ms,total_ms,error,data)
@@ -112,6 +116,9 @@ class NavigationReportsTests(unittest.TestCase):
             self.assertEqual(float(candidate["median_paired_gap_speedup"]), 5.0)
             self.assertAlmostEqual(float(candidate["p95_first_feasible_ms"]), 2.9)
             self.assertEqual(float(candidate["p95_first_gap_ms"]), 2.0)
+            self.assertEqual(candidate["certified_by_deadline"], "1")
+            # The reference reaches epsilon at 10, 6, 6 and 4 ms with a 6 ms deadline.
+            self.assertEqual(by_key["view", "replay", "full-soc"]["certified_by_deadline"], "3")
             self.assertEqual(
                 (candidate["common_qps"], candidate["verification_qps"], candidate["max_exact_pairs"]),
                 ("8", "12", "7"),
@@ -129,6 +136,44 @@ class NavigationReportsTests(unittest.TestCase):
                 (raw["attempted"], raw["p95_first_gap_ms"], raw["recording_status"]),
                 ("0", "", "missing_metric_calibration"),
             )
+
+    def test_status_uses_one_snapshot_while_a_checkpoint_is_completed(self):
+        with tempfile.TemporaryDirectory() as temp:
+            out = Path(temp)
+            db_path = out / "results.sqlite3"
+            (out / "manifest.json").write_text(json.dumps(dict(task="navigation", state="running",
+                run_id="run", signature="sig")), encoding="utf-8")
+            with closing(sqlite3.connect(out / "writer.lock")) as lock, closing(sqlite3.connect(db_path)) as writer:
+                lock.execute("BEGIN EXCLUSIVE")
+                writer.execute("PRAGMA journal_mode=WAL")
+                writer.executescript(SCHEMA)
+                key = ("view", "ego", 0, "replay", 1)
+                with writer:
+                    writer.execute("INSERT INTO run_info VALUES (1,'run','sig')")
+                    writer.execute("INSERT INTO progress VALUES (?,?,?,?,?,?,?)",
+                                   (*key, 32, json.dumps({"attempted": {"full-soc": 32}})))
+                original_reader = full_report._read_only
+
+                def complete_on_second_read(sql):
+                    if sql.startswith("SELECT mode,state FROM progress"):
+                        with writer:
+                            writer.execute("INSERT INTO episodes VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                                           (*key, "full-soc", "complete", 33, 33, 0, None, 0))
+                            writer.execute("DELETE FROM progress")
+
+                def reader(path):
+                    db = original_reader(path)
+                    db.set_trace_callback(complete_on_second_read)
+                    return db
+
+                first, second = io.StringIO(), io.StringIO()
+                with patch.object(full_report, "_read_only", reader), redirect_stdout(first):
+                    self.assertEqual(main(["--status", str(out)]), 0)
+                with redirect_stdout(second):
+                    self.assertEqual(main(["--status", str(out)]), 0)
+                self.assertIn("State: running", first.getvalue())
+                self.assertIn("Committed method calls: 32", first.getvalue())
+                self.assertIn("Committed method calls: 33", second.getvalue())
 
     def test_status_distinguishes_active_writer_from_an_orphan_without_writing(self):
         with tempfile.TemporaryDirectory() as temp:

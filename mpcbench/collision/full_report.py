@@ -39,6 +39,7 @@ SUMMARY_FIELDS = (
     "method",
     *EPISODE_COUNTS,
     "at_gap",
+    "certified_by_deadline",
     "p50_total_ms",
     "p95_total_ms",
     "paired_gap_trials",
@@ -64,6 +65,7 @@ GROUP_FIELDS = (
     "recordings",
     "recordings_with_attempts",
     "attempts",
+    "certified_by_deadline",
     "paired_gap_trials",
     "recordings_with_pairs",
     "median_recording_gap_speedup",
@@ -86,7 +88,8 @@ SELECT ego,segment,mode,repeat,frame,method,outcome,case_status,U,error,total_ms
        json_extract(data,'$.common_qps') AS common_qps, json_extract(data,'$.common_socps') AS common_socps,
        json_extract(data,'$.verification_qps') AS verification_qps, json_extract(data,'$.max_exact_pairs') AS max_exact_pairs,
        json_extract(data,'$.miss_feasible_deadline') AS missed_feasible_deadline,
-       json_extract(data,'$.miss_gap_deadline') AS missed_gap_deadline
+       coalesce(json_extract(data,'$.miss_gap_deadline'),
+                first_gap_ms IS NULL OR first_gap_ms > json_extract(data,'$.deadline_ms')) AS missed_gap_deadline
 FROM trials WHERE recording=? ORDER BY ego,segment,mode,repeat,frame,method
 """
 
@@ -115,7 +118,6 @@ class RecordingTotals:
         # v1 closed-loop rows did not store a case_status. Their saved U is still a witness.
         label = row["case_status"] or ("witnessed_feasible" if row["U"] is not None else "unresolved")
         self.counts[label] += 1
-        self.counts["false_infeasible"] += row["outcome"] == "false_infeasible"
         for key in (*WORK_COUNTS, *DEADLINE_COUNTS):
             self.counts[key] += row[key] or 0
         self.max_exact_pairs = max(self.max_exact_pairs, row["max_exact_pairs"] or 0)
@@ -123,11 +125,13 @@ class RecordingTotals:
             if self.first_error is None:
                 self.first_error = f"{row['ego']} / frame {row['frame']}: {row['error']}"
             return
+        self.counts["false_infeasible"] += row["outcome"] == "false_infeasible"
         if row["first_feasible_ms"] is not None:
             self.feasible.append(row["first_feasible_ms"])
         if row["outcome"] == "certified_gap":
             time = row["first_gap_ms"]
             self.gap.append(time)
+            self.counts["certified_by_deadline"] += row["missed_gap_deadline"] == 0
             if reference_ms is not None and reference_ms > 0 and time > 0:
                 self.ratios.append(reference_ms / time)
 
@@ -138,6 +142,7 @@ class RecordingTotals:
         result.update(
             timed_feasible_trials=len(self.feasible),
             at_gap=len(self.gap),
+            certified_by_deadline=self.counts["certified_by_deadline"],
             paired_gap_trials=len(self.ratios),
             median_paired_gap_speedup=float(np.median(np.frombuffer(self.ratios, dtype=np.float64)))
             if self.ratios
@@ -214,6 +219,7 @@ def group_rows(rows):
             recordings=len(views),
             recordings_with_attempts=len(eligible),
             attempts=sum(r["attempted"] for r in eligible),
+            certified_by_deadline=sum(r["certified_by_deadline"] for r in eligible),
             paired_gap_trials=sum(r["paired_gap_trials"] for r in views),
             recordings_with_pairs=len(paired),
             median_recording_gap_speedup=median(paired) if paired else None,
@@ -248,8 +254,10 @@ def print_results_preview(out):
         grouped[row["mode"], row["method"]].append(row)
     single = len({r["recording"] for r in rows}) == 1
     has_gap_times = single and "p95_first_gap_ms" in rows[0]
+    has_deadline_count = "certified_by_deadline" in rows[0]
     print(
-        "mode         method                 at epsilon / attempted   paired trials"
+        "mode         method                 at epsilon / attempted"
+        + ("   by deadline" if has_deadline_count else "") + "   paired trials"
         + ("   p95 to epsilon (ms)" if has_gap_times else "")
         + ("   paired speedup" if single else "")
     )
@@ -257,6 +265,10 @@ def print_results_preview(out):
         hits = sum(int(r["at_gap"]) for r in values)
         attempts = sum(int(r["attempted"]) for r in values)
         pairs = sum(int(r["paired_gap_trials"]) for r in values)
+        deadline = ""
+        if has_deadline_count:
+            timely = sum(int(r["certified_by_deadline"]) for r in values)
+            deadline = f" {timely:>12}"
         measurements = ""
         if single:
             row = values[0]
@@ -267,7 +279,7 @@ def print_results_preview(out):
                 else "-"
             )
             measurements = (f"   {p95:>19}" if has_gap_times else "") + f"   {speed:>14}"
-        print(f"{mode:<12} {method:<21} {hits:>8} / {attempts:<11} {pairs:>10}{measurements}")
+        print(f"{mode:<12} {method:<21} {hits:>8} / {attempts:<11}{deadline} {pairs:>10}{measurements}")
         if mode == "closed-loop":
             finished = sum(int(r["complete_segments"]) for r in values)
             segments = sum(int(r["track_segments"]) for r in values)
@@ -369,6 +381,7 @@ def show_status(path):
         if not active and manifest["state"] == "running":
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         with closing(_read_only(db_path)) as db:
+            # A completed checkpoint moves between progress and episodes in one writer transaction.
             db.execute("BEGIN")
             tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             if "run_info" in tables or ("run_id" in manifest and not active):

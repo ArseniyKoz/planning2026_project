@@ -13,7 +13,7 @@ from unittest.mock import patch
 import numpy as np
 
 from mpcbench.collision.baselines import METHODS, full_soc
-from mpcbench.collision.benchmark import evaluate_scene
+from mpcbench.collision.benchmark import classify_fixed, evaluate_scene
 from mpcbench.collision.checker import BoundChecker, Tolerances, assess, minimum_quadratic, physical_clearance
 from mpcbench.collision.problem import read_scene, read_suite
 from mpcbench.collision.statistics import rate_interval
@@ -43,6 +43,23 @@ class CollisionTests(unittest.TestCase):
         self.assertEqual(minimum_quadratic(Fraction(1), Fraction(-3), Fraction(0)), (-2, 1))
         # A tangential separation can keep surfaces clear when the projection fails.
         self.assertGreater(physical_clearance([1.02, .5], [-.2, 0], [.2, 0], 1), 0)
+
+    def test_plugin_error_and_genuine_false_infeasibility_remain_distinct(self):
+        def malformed(case, emit, rng):
+            emit([0, 0])
+            return "infeasible"
+
+        def no_solution(case, emit, rng):
+            return "infeasible"
+
+        case = self.golden
+        exact = case.rational()
+        rows = [trial(case, exact, method, self.tol, Fraction(".001"), 10000, 1)[0]
+                for method in (malformed, no_solution, full_soc)]
+        classify_fixed(rows, case, exact, self.tol)
+        self.assertEqual([r["outcome"] for r in rows], ["error", "false_infeasible", "certified_gap"])
+        self.assertIn("shape", rows[0]["error"])
+        self.assertTrue(all(r["case_status"] == "witnessed_feasible" for r in rows))
 
     def test_full_exchange_and_adaptive_certify_known_optimum(self):
         c = self.golden

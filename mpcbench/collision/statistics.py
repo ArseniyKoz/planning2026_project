@@ -157,10 +157,12 @@ def summarize(trials):
         item = dict(scope=scope, source=source, family=family, regime=regime, method=method, scenes=len(by_scene), trials=len(rows),
                     feasible=sum(r["first_feasible_ms"] is not None for r in valid),
                     at_gap=sum(r["outcome"] == "certified_gap" for r in rows),
+                    certified_by_deadline=sum(r["outcome"] == "certified_gap" and not r["miss_gap_deadline"]
+                                              for r in valid),
                     witnessed_feasible_scenes=len({r["group"] for r in rows if r["case_status"] == "witnessed_feasible"}),
                     proved_infeasible_scenes=len({r["group"] for r in rows if r["case_status"] == "proved_infeasible"}),
                     unresolved_scenes=len({r["group"] for r in rows if r["case_status"] == "unresolved"}),
-                    false_infeasible=sum(r["outcome"] == "false_infeasible" for r in rows),
+                    false_infeasible=sum(r["outcome"] == "false_infeasible" for r in valid),
                     between_node_scenes=len({r["group"] for r in rows if r["miss_between_nodes"]}),
                     rejected_between_node_scenes=len({r["group"] for r in rows if r["U"] is None and r["miss_between_nodes"]}),
                     errors=len(errors),

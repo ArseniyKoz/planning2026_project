@@ -53,6 +53,51 @@ class NavigationResumeTests(unittest.TestCase):
         with closing(sqlite3.connect(first / "results.sqlite3")) as db:
             self.assertEqual(read_run_identity(db), (right["run_id"], right["signature"]))
 
+    def test_resume_rejects_changed_method_parameters_and_weights(self):
+        package = self.root / "tuned"
+        assets = package / "data"
+        assets.mkdir(parents=True)
+        (package / "__init__.py").write_text(
+            "import json\nfrom pathlib import Path\nimport numpy as np\n"
+            "data = Path(__file__).parent / 'data'\n"
+            "gain = json.loads((data / 'gain.json').read_text()) * len((data / 'weights.bin').read_bytes())\n"
+            "def solve_collision(case, emit, rng):\n    emit(np.full((case.horizon, 2), gain))\n",
+            encoding="utf-8",
+        )
+        gain, weights = assets / "gain.json", assets / "weights.bin"
+        gain.write_bytes(b"0.0")
+        weights.write_bytes(b"\r\n")
+        out = package / "run"
+        args = self.args(out, "--ego", "ego", "--plugin", str(package), "--method", "tuned")
+        solve, calls = full_run.trial, 0
+
+        def interrupt(*args):
+            nonlocal calls
+            calls += 1
+            if calls == 5:
+                raise KeyboardInterrupt
+            return solve(*args)
+
+        with patch.object(full_run, "CHECKPOINT_FRAMES", 2), patch.object(full_run, "trial", interrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                main(args)
+        before = self.manifest(out)
+        self.assertEqual(before["attempts"], 4)
+        for path, changed in ((gain, b"0.5"), (weights, b"\n")):
+            with self.subTest(path=path.name):
+                original = path.read_bytes()
+                path.write_bytes(changed)
+                with self.assertRaises(SystemExit):
+                    main([*args, "--resume"])
+                self.assertIn("plugins", self.stderr.getvalue())
+                self.assertEqual(self.manifest(out), before)
+                path.write_bytes(original)
+        cache = package / "__pycache__"
+        cache.mkdir(exist_ok=True)
+        (cache / "helper.pyc").write_bytes(b"generated")
+        self.assertEqual(main([*args, "--resume"]), 0)
+        self.assertEqual(self.manifest(out)["attempts"], 8)
+
     def test_missing_trial_blocks_a_completed_resume(self):
         dest = self.root / "run"
         args = self.args(dest)

@@ -41,8 +41,8 @@ uv run --locked python -m mpcbench --experiment collision-dev --method my_mpc --
 
 Метод принимается через pull request в `main`.
 
-- В ветке разместите код метода и, если появились зависимости, обновлённые `pyproject.toml` и `uv.lock`.
-- В описании кратко изложите принцип метода. Для своего метода и `full-soc` приведите строки `scope=all` из `summary.csv`. Для сравнения достаточно столбцов `method`, `trials`, `at_gap`, `missed_gap_deadline`, `p95_first_gap_ms` и `errors`.
+- Разместите код, файлы параметров и веса в пакете метода. При новых зависимостях обновите `pyproject.toml` и `uv.lock`. Перед `--resume` стенд сверяет содержимое пакета.
+- В описании кратко изложите принцип метода. Для своего метода и `full-soc` приведите из строки `scope=all` в `summary.csv` поля `method`, `trials`, `certified_by_deadline`, `at_gap`, `p95_first_gap_ms` и `errors`. Доля успехов к дедлайну равна `certified_by_deadline / trials`.
 
 ## Результаты
 
@@ -50,7 +50,7 @@ uv run --locked python -m mpcbench --experiment collision-dev --method my_mpc --
 
 | Файл | Содержимое |
 |---|---|
-| `summary.csv` | Число попыток, сертификатов, пропусков дедлайна и ошибок по методам. p95 времени до сертификата считается по успешным попыткам. |
+| `summary.csv` | `certified_by_deadline` считает попытки, где метод вовремя достиг заданной точности и завершился без ошибки. `at_gap` учитывает также более поздние сертификаты. p95 считается по успешным попыткам. |
 | `manifest.json` | Параметры запуска, версии кода и данных, сведения о машине. |
 | `trials.csv`, `events.jsonl` | В локальном replay — исход каждой попытки и журнал проверенных кандидатов. |
 | `results.sqlite3`, `coverage.csv`, `groups.csv` | В `navigation-full` — измерения по кадрам, охват данных и сводка по группам. |
