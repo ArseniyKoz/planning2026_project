@@ -31,8 +31,8 @@ class Experiment:
     epsilon: float = .001
 
     def validate(self):
-        if self.task not in ("control", "collision"):
-            raise ValueError("task must be control or collision")
+        if self.task not in ("control", "collision", "navigation"):
+            raise ValueError("task must be control, collision or navigation")
         if self.task == "control" and self.encounters:
             raise ValueError("encounter filters apply to collision tasks")
         if type(self.epsilon) not in (int, float) or not math.isfinite(self.epsilon) or self.epsilon < 0:

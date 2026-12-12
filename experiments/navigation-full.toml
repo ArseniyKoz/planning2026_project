@@ -1,0 +1,8 @@
+description = "Полные траектории всех участников в navground и ACME на исходной частоте 10 Гц"
+task = "navigation"
+suite = "data/navigation-full.json.gz"
+methods_dir = "../methods"
+mode = "replay"
+horizon = 32
+repeat = 1
+epsilon = 0.001

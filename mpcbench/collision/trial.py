@@ -17,7 +17,7 @@ from .model import SOLVE_COUNTS
 class Feedback:
     feasible: bool
     gap_met: bool
-    violations: tuple  # (obstacle index * H + interval index, normalized time)
+    violations: tuple  # (index in case.collision_pieces(), normalized time within that piece)
 
 
 class CertificateError(RuntimeError):

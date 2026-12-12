@@ -1,6 +1,7 @@
 """Local benchmark CLI."""
 
 import argparse
+import gzip
 import json
 import os
 import random
@@ -29,7 +30,7 @@ def parser():
     p = argparse.ArgumentParser(description="Compare MPC computation and control quality.",
                                 argument_default=argparse.SUPPRESS)
     p.add_argument("--experiment", help="experiment name or path to a TOML file")
-    p.add_argument("--task", choices=("control", "collision"), help="task type, normally set in the experiment")
+    p.add_argument("--task", choices=("control", "collision", "navigation"), help="task type, normally set in the experiment")
     p.add_argument("--epsilon", type=float, help="absolute objective gap for fixed-normal collision MPC")
     p.add_argument("--list-experiments", action="store_true", help="show the named experiments and exit")
     p.add_argument("--list-scenarios", action="store_true", help="show matching scenario IDs and sizes and exit")
@@ -48,6 +49,16 @@ def parser():
     p.add_argument("--horizon", type=int, help="override the MPC prediction horizon")
     p.add_argument("--deadline-ms", type=float, help="decision deadline in ms (default: plant time step)")
     p.add_argument("--out", type=Path, help="new directory for the results")
+    full = p.add_argument_group("full navigation recordings")
+    full.add_argument("--corpus-dir", type=Path, help="directory for verified full-recording release packs")
+    full.add_argument("--prepare", action="store_true", help="download and verify the selected full source packs")
+    full.add_argument("--count", action="store_true", help="count complete native replay decisions per method/repeat")
+    full.add_argument("--audit", action="store_true", help="decode every selected recording and verify its timeline")
+    full.add_argument("--originals", action="store_true", help="also fetch the verbatim annotations, calibrations and native YAML")
+    full.add_argument("--ego", help="select one participant ID; the full experiment uses every participant")
+    full.add_argument("--frame", type=int, help="select one native replay decision; the full experiment uses every interval")
+    full.add_argument("--calibrations", type=Path, help="JSON of additional pixel-to-metre matrices keyed by view ID")
+    full.add_argument("--resume", action="store_true", help="continue completed track blocks in the specified --out")
     return p
 
 
@@ -78,19 +89,24 @@ def select_cases(config):
 
 def default_experiment(options):
     task = options.get("task")
+    if task == "navigation":
+        return "navigation-full"
     if task == "control":
         return None
-    if task == "collision" or {"encounters", "epsilon"} & options.keys():
+    if task == "collision":
         return "collision-smoke"
     if "suite" in options:
         path = suite_path(options["suite"])
-        if path.suffix == ".gz":  # gzip suites are supported by the collision track
-            return "collision-smoke"
-        with path.open(encoding="utf-8") as file:
+        opener = gzip.open if path.suffix == ".gz" else open
+        with opener(path, "rt", encoding="utf-8") as file:
             suite = json.load(file)
         if not isinstance(suite, dict):
             raise ValueError("the suite must be a JSON object")
+        if suite.get("format") == "full-navigation-v1":
+            return "navigation-full"
         return "collision-smoke" if suite.get("task") == "collision" else None
+    if {"encounters", "epsilon"} & options.keys():
+        return "collision-smoke"
     if "horizon" in options or METHODS.keys() & set(options.get("methods", ())):
         return None
     if "methods" in options:
@@ -141,15 +157,23 @@ def main(argv=None):
     experiment_name = options.pop("experiment", None)
     list_scenarios = options.pop("list_scenarios", False)
     out = options.pop("out", None)
+    full_options = {k: options.pop(k) for k in ("corpus_dir","prepare","audit","count","originals","ego","frame","calibrations","resume")
+                    if k in options}
     recipe = None
     try:
         if experiment_name is None:
-            experiment_name = default_experiment(options)
+            experiment_name = "navigation-full" if full_options and "task" not in options else default_experiment(options)
         config = Experiment()
         if experiment_name is not None:
             config, recipe, _ = read_experiment(experiment_name)
         config = replace(config, **options)
         config.validate()
+        if config.task == "navigation":
+            from .collision.full_run import run as run_full_navigation
+
+            return run_full_navigation(config, recipe, out, list_scenarios, full_options, THREAD_VARS)
+        if full_options:
+            raise ValueError("full-recording options require --experiment navigation-full")
         if config.task == "collision":
             from .collision.benchmark import run as run_collision
 

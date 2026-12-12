@@ -1,6 +1,6 @@
 # Работа с бенчмарком
 
-Методы добавляются в `methods/<имя>/`, конфигурации запуска — в `experiments/<имя>.toml`. Основной трек обхода препятствий использует `solve_collision(case, emit, rng)` и `--experiment collision-smoke`. Данные, метрики и условия статистического сравнения описаны в experiments/data/collision/README.md. Контракт линейного MPC и общий порядок работы приведены в methods/README.md.
+Методы добавляются в `methods/<имя>/`, конфигурации запуска — в `experiments/<имя>.toml`. Навигационные задачи используют `solve_collision(case, emit, rng)`. Быстрая проверка — `--experiment collision-smoke`. Полный корпус — `--experiment navigation-full`, объём можно узнать через `--count`. Протоколы приведены в experiments/data/navigation-full.md и experiments/data/collision/README.md. Контракт плагинов приведён в methods/README.md.
 
 После изменений можно запустить проверку ядра и тест подключения внешнего контроллера.
 
