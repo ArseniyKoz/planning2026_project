@@ -7,11 +7,14 @@ import numpy as np
 from .model import Model, optimize
 
 
+_CANDIDATE_STATUSES = {"Solved", "AlmostSolved", "MaxIterations", "MaxTime"}
+
+
 def emit_solution(solution, case, emit):
     status = str(solution.status)
     if status in {"PrimalInfeasible", "AlmostPrimalInfeasible"}:
         return "infeasible", None
-    if status in {"Solved", "AlmostSolved", "MaxIterations", "MaxTime"}:
+    if status in _CANDIDATE_STATUSES:
         controls = np.asarray(solution.x[: 2 * case.horizon]).reshape(case.horizon, 2)
         if np.isfinite(controls).all():
             return status, emit(controls)
@@ -20,8 +23,36 @@ def emit_solution(solution, case, emit):
 
 def full_soc(case, emit, rng=None):
     model = Model(case)
-    answer = optimize(model, model.linear_rows(), exact_pairs=range(len(model.pairs)))
-    return emit_solution(answer, case, emit)[0]
+    pairs = range(len(model.pairs))
+    nominal = optimize(model, model.linear_rows(), exact_pairs=pairs)
+    nominal_status, feedback = emit_solution(nominal, case, emit)
+    if feedback is None and nominal_status in _CANDIDATE_STATUSES and np.isfinite(nominal.x[:model.dim]).all():
+        return nominal_status  # A collector such as list.append supplies no feedback.
+    if feedback is not None and feedback.gap_met:
+        return nominal_status
+    nominal_feasible = feedback is not None and feedback.feasible
+    tolerance = case.tolerances
+
+    def relaxed(inset):
+        rows = model.linear_rows(accel_tol=max(0., float(tolerance.accel) - inset),
+                                 speed_tol=max(0., float(tolerance.speed) - inset))
+        return optimize(model, rows, exact_pairs=pairs, clearance_tol=max(0., float(tolerance.clearance) - inset))
+
+    answer = relaxed(0.)
+    status, feedback = emit_solution(answer, case, emit)
+    if feedback is None or feedback.feasible:
+        if status == "infeasible" and nominal_feasible:
+            return nominal_status
+        return status
+
+    # An active relaxed constraint can round just outside the rational check.
+    # Move one numerical residual inside to obtain another primal candidate.
+    inset = max(8 * np.finfo(float).eps, answer.r_prim)
+    status, feedback = emit_solution(relaxed(inset), case, emit)
+    if feedback is not None and feedback.feasible:
+        return status
+    # Failure of the tightened solve cannot establish infeasibility of the full set.
+    return nominal_status if nominal_feasible else "numerical_rejection"
 
 
 def grid_rows(model, ordinary, pieces, safe):

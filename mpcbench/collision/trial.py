@@ -2,7 +2,7 @@
 
 import copy
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
 from time import perf_counter_ns
 
@@ -33,7 +33,7 @@ def outward(value, upper):
 
 
 def trial(case, exact_case, solve, tol, epsilon, deadline_ms, seed):
-    supplied = copy.deepcopy(case)
+    supplied = replace(copy.deepcopy(case), tolerances=tol, epsilon=epsilon, deadline_ms=deadline_ms)
     rng = np.random.default_rng(seed)
     events = []
     upper, best_event, in_time, action = None, None, None, None
@@ -47,7 +47,9 @@ def trial(case, exact_case, solve, tol, epsilon, deadline_ms, seed):
         nonlocal upper, lower, verifier, best_event, in_time, action, first_feasible, first_gap, checking_ns
         begin = perf_counter_ns()
         try:
-            u = array(controls, "accelerations", (case.horizon, 2))
+            # Keep the submitted values for the certificate, event log and action
+            # even if a participant reuses its output buffer while checking runs.
+            u = array(controls, "accelerations", (case.horizon, 2)).copy()
             result = assess(exact_case, u, tol)
             checked = elapsed()
             event = dict(feasible=result.feasible, checked_ms=checked, cost=float(result.cost),
@@ -86,12 +88,13 @@ def trial(case, exact_case, solve, tol, epsilon, deadline_ms, seed):
     work = dict(common_qps=0, common_socps=0, verification_qps=0, max_exact_pairs=0)
     token = SOLVE_COUNTS.set(work)
     start = perf_counter_ns()
-    error = None
+    error = error_ms = None
     try:
         status = str(solve(supplied, emit, rng) or "finished")
     except CertificateError:
         raise
     except (Exception, SystemExit) as exc:
+        error_ms = elapsed()
         status, error = "exception", f"{type(exc).__name__}: {exc}"
     finally:
         SOLVE_COUNTS.reset(token)
@@ -100,6 +103,8 @@ def trial(case, exact_case, solve, tol, epsilon, deadline_ms, seed):
     shown = best_event or last
     if events and not last and error is None:
         error = events[-1].get("error") or "invalid submissions"
+        # A rejected submission is recoverable while the participant is running.
+        error_ms = total_ms
     if error:
         outcome = "error"
     elif first_gap is not None:
@@ -111,7 +116,8 @@ def trial(case, exact_case, solve, tol, epsilon, deadline_ms, seed):
     else:
         outcome = "rejected" if events else "no_candidate"
     return {
-        "outcome": outcome, "method_status": status, "error": error, "submissions": len(events), **work,
+        "outcome": outcome, "method_status": status, "error": error, "error_ms": error_ms,
+        "submissions": len(events), **work,
         "U": outward(upper, True) if upper is not None else None,
         "L": outward(lower, False) if upper is not None else None,
         "gap": outward(upper-lower, True) if upper is not None else None,
