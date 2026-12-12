@@ -1,0 +1,4 @@
+description = "Быстрая проверка подключения метода на четырёх небольших сценариях"
+suite = "data/dev.json"
+methods_dir = "../methods"
+repeat = 1

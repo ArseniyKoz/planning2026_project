@@ -1,0 +1,7 @@
+description = "54 отложенных сценария, оба режима, три повтора"
+suite = "data/external-heldout.json"
+methods_dir = "../methods"
+mode = "both"
+repeat = 3
+seed = 42
+order_seed = 42

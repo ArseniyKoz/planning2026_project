@@ -1,7 +1,7 @@
 """Port of selected CAESAR MPC problem definitions, distributed under EPL-1.0.
 
 Upstream authors: Joachim Ferreau, Helfried Peyrl, Dimitris Kouzoupis and
-Andrea Zanelli, ABB Corporate Research. See suites/licenses/CAESAR-EPL-1.0.txt.
+Andrea Zanelli, ABB Corporate Research. See ../licenses/CAESAR-EPL-1.0.txt.
 The numerical plant matrices are read from the pinned upstream sources.
 """
 

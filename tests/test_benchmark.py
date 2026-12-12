@@ -8,9 +8,10 @@ from pathlib import Path
 
 import numpy as np
 
-from mpcbench.__main__ import catalog_paths
+from mpcbench.plugins import catalog_paths
 from mpcbench.api import Decision, Observation
 from mpcbench.baselines import LinearMPC
+from mpcbench.experiments import DATA
 from mpcbench.report import ROOT, pair_with_baseline
 from mpcbench.runner import run_episode
 from mpcbench.scenarios import Scenario, parse_model, read_suite
@@ -113,8 +114,8 @@ class BenchmarkTests(unittest.TestCase):
 
     def test_paired_ratios_and_failed_comparison(self):
         row, _ = episode(fixed_action(Decision(np.array([0.]), solver_calls=1)))
-        ref = dict(row, method="mpc-warm", repeat=1, total_controller_ms=20)
-        good = dict(row, repeat=1, total_controller_ms=10, solver_calls=1, cost=row["cost"] * 1.1)
+        ref = dict(row, method="mpc-warm", repeat=1, total_controller_ms=20, total_solver_calls=2)
+        good = dict(row, repeat=1, total_controller_ms=10, solver_calls=1, total_solver_calls=1, cost=row["cost"] * 1.1)
         failed = dict(row, repeat=1, status="failed", cost=None)
         pair_with_baseline([ref, good, failed])
         self.assertEqual(good["paired_speedup"], 2)
@@ -123,12 +124,12 @@ class BenchmarkTests(unittest.TestCase):
         self.assertIsNone(failed["paired_speedup"])
 
     def test_suites_and_horizon_pair(self):
-        _, cases = read_suite(ROOT / "suites" / "dev.json")
+        _, cases = read_suite(DATA / "dev.json")
         a, b = [s for s in cases if s.id.startswith("cart-step")]
         self.assertNotEqual(a.model.horizon, b.model.horizon)
         for field in ("replay_states", "reference", "disturbances", "initial"):
             np.testing.assert_array_equal(getattr(a, field), getattr(b, field))
-        _, heldout = read_suite(ROOT / "suites" / "heldout.json")
+        _, heldout = read_suite(DATA / "heldout.json")
         self.assertFalse({s.id for s in cases} & {s.id for s in heldout})
 
     def test_cli_with_external_controller_and_files(self):

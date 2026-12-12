@@ -1,6 +1,6 @@
 """Rebuild the frozen external suites from two pinned public Git checkouts.
 
-The normal benchmark reads the resulting JSON offline. See suites/EXTERNAL.md
+The normal benchmark reads the resulting JSON offline. See ../README.md
 for the optional build environment and the distinction between source instances
 and the local 20-step comparison protocol.
 """
@@ -99,7 +99,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--osqp-source", type=Path, required=True)
     parser.add_argument("--caesar-source", type=Path, required=True)
-    parser.add_argument("--out", type=Path, default=Path(__file__).resolve().parents[1] / "suites")
+    parser.add_argument("--out", type=Path, default=Path(__file__).resolve().parents[1])
     args = parser.parse_args()
     control_file = "problem_classes/control.py"
     verify_checkout(args.osqp_source, OSQP_REV, [control_file])

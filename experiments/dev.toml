@@ -1,0 +1,4 @@
+description = "16 открытых задач CAESAR и OSQP Control для разработки"
+suite = "data/external-dev.json"
+methods_dir = "../methods"
+repeat = 1
