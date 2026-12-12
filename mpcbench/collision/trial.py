@@ -1,6 +1,7 @@
 """One fixed subproblem. Only independently checked candidates become incumbents."""
 
 import copy
+import inspect
 import math
 from dataclasses import dataclass, replace
 from fractions import Fraction
@@ -90,7 +91,14 @@ def trial(case, exact_case, solve, tol, epsilon, deadline_ms, seed):
     start = perf_counter_ns()
     error = error_ms = None
     try:
-        status = str(solve(supplied, emit, rng) or "finished")
+        result = solve(supplied, emit, rng)
+        if result is not None and not isinstance(result, str):
+            if inspect.isawaitable(result) or inspect.isasyncgen(result) or inspect.isgenerator(result):
+                if inspect.iscoroutine(result) and inspect.getcoroutinestate(result) == inspect.CORO_CREATED:
+                    result.close()
+                raise TypeError(f"solve_collision returned {type(result).__name__}. "
+                                "Submit candidates with emit and return a synchronous status or None.")
+        status = str(result or "finished")
     except CertificateError:
         raise
     except (Exception, SystemExit) as exc:

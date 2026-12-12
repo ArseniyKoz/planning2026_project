@@ -23,13 +23,15 @@ uv run --locked python -m mpcbench --experiment collision-smoke --method fast_mp
 
 В `summary.csv` строки с `scope=all` показывают число попыток `trials`, допустимых результатов `feasible` и результатов с сертификатом точности `at_gap`. У примера выше это 4, 3 и 2 соответственно. В `trials.csv` видны исход, границы `U` и `L` и время `first_gap_ms` по каждой попытке. При ошибке метод и причина выводятся в терминал, причина сохраняется в столбце `error`. В журнале `events.jsonl` можно проверить каждый предъявленный кандидат. [Поля отчёта](../experiments/data/collision/README.md)
 
-Проверить тот же метод на одном полном кадре можно до отправки изменений. При первом запуске понадобится архив выбранного семейства. Путь к заранее загруженным архивам можно передать через `--corpus-dir`. В `summary.csv` будут две строки, по одной для `fast_mpc` и `full-soc`. Детали решений доступны в таблице `trials` файла `results.sqlite3`. [Данные и результаты полного режима](../experiments/data/navigation-full.md)
+Проверить тот же метод на реальном кадре можно до отправки изменений. Эта команда использует тот же архив GMU на 6,93 МБ, что и пример в корневом README. Путь к имеющимся архивам можно передать через `--corpus-dir`. В `summary.csv` будут две строки, по одной для `fast_mpc` и `full-soc`. Детали решений доступны в таблице `trials` файла `results.sqlite3`. [Данные и результаты полного режима](../experiments/data/navigation-full.md)
 
 ```sh
-uv run --locked python -m mpcbench --experiment navigation-full --scenario navground-cross-00000 --ego 0 --frame 100 --method fast_mpc --out results/fast-mpc-frame
+uv run --locked python -m mpcbench --experiment navigation-full --scenario acme-gmu-engr_elev_6 --ego human5 --frame 500 --method fast_mpc --out results/fast-mpc-frame
 ```
 
 ### Контракт навигационного метода
+
+Стенд вызывает `solve_collision(case, emit, rng)` синхронно с тремя позиционными аргументами. Предъявляйте ускорения вызовом `emit(controls)` во время решения. После последней подачи верните строку статуса или `None`. При просмотре каталога и планировании полного прогона стенд проверяет доступную сигнатуру и синхронность точки входа.
 
 Для отладки используйте `--experiment collision-dev --method <имя>`. Для полного прогона после слияния pull request в `main` используйте `--experiment navigation-full`. Прежнюю таблицу по 555 локальным окнам воспроизводит `--experiment collision-heldout`. При выборе своего метода эталон `full-soc` входит в сравнение автоматически.
 
@@ -54,8 +56,8 @@ uv run --locked python -m mpcbench --experiment navigation-full --scenario navgr
    ```
 
 2. Для обхода препятствий скопируйте `methods/adaptive_intervals` в `methods/fast_mpc` и замените `solve_collision` своей реализацией. Для линейного управления шаблоном служит `methods/every_other_step`. Если методу нужна дополнительная библиотека, добавьте её через `uv add` и включите изменения `pyproject.toml` и `uv.lock` в тот же pull request.
-3. Выполните короткий запуск из раздела «Первый запуск» и проверьте строки своего метода рядом с результатами `full-soc`.
-4. Сохраните изменения и отправьте ветку. На GitHub откройте pull request из этой ветки в `main`.
+3. Для `solve_collision` выполните короткий запуск из раздела «Первый запуск» и сравните свой метод с `full-soc`. Для линейного `create_controller` выполните `uv run --locked python -m mpcbench --experiment smoke --method fast_mpc` и сравните его с `mpc-warm`.
+4. Добавьте файлы своего метода и изменения зависимостей, затем отправьте ветку. Ниже показана команда для пакета `methods/fast_mpc/`. Если метод состоит из одного файла, укажите в `git add` путь `methods/fast_mpc.py`. На GitHub откройте pull request из своей ветки в `main`.
 
    ```sh
    git add -- methods/fast_mpc pyproject.toml uv.lock
@@ -74,13 +76,13 @@ uv run --locked python -m mpcbench --experiment navigation-full --count
 uv run --locked python -m mpcbench --experiment navigation-full --scenario acme-gmu-engr_elev_6 --out results/elevator
 ```
 
-Стенд найдёт совместимые методы, добавит бейзлайны выбранного трека и выполнит сравнения последовательно. `results/<время>/summary.csv` содержит общую таблицу. В соседнем `manifest.json` сохраняются Git-коммит, список методов, хеши их Python-кода, параметры и сведения о машине. Для прежних контроллеров используется `--experiment heldout`.
+Стенд найдёт совместимые методы, добавит бейзлайны выбранного трека и выполнит сравнения последовательно. Для этой команды таблица находится в `results/elevator/summary.csv`, а `uv run --locked python -m mpcbench --status results/elevator` выводит итог в терминале. В соседнем `manifest.json` сохраняются Git-коммит, список методов, хеши их Python-кода, параметры и сведения о машине. Для прежних контроллеров используется `--experiment heldout`.
 
 В `manifest.json` раздел `plugins` содержит `entry_file` и `sha256` точки входа. Для пакета `package_sha256` идентифицирует все его Python-файлы. У отдельного файла с дополнительными локальными Python-модулями `source_tree_sha256` охватывает исходники снимка. Отложенные относительные импорты читают эти же исходники. Версии заявленных сторонних библиотек закреплены в `uv.lock`, его хеш записан в `lock_sha256`. Перед полным прогоном стенд проверяет импорт выбранных методов. Исключения внутри `solve_collision` регистрируются в записях соответствующих попыток.
 
 ## Контракт линейного контроллера
 
-`obs.state` — состояние, `obs.reference` — H целевых состояний для стадий и цель терминального штрафа. Модель содержит A, B, диагонали Q и R, матрицу или диагональ QN, пределы и узлы их применения. Контроллер возвращает вектор управления или `mpcbench.api.Decision`. В `Decision` можно приложить план размера H × nu, число вызовов QP и итерации шага. Для полного учёта QP укажите в объекте также `setup_solver_calls` и `setup_iterations`, включая нули. Подготовка в фабрике входит в таймер. [Подробности измерения](../experiments/README.md)
+Фабрика `create_controller(model, rng)` получает два позиционных аргумента и синхронно возвращает контроллер. `obs.state` — состояние, `obs.reference` — H целевых состояний для стадий и цель терминального штрафа. Модель содержит A, B, диагонали Q и R, матрицу или диагональ QN, пределы и узлы их применения. Контроллер возвращает вектор управления или `mpcbench.api.Decision`. В `Decision` можно приложить план размера H × nu, число вызовов QP и итерации шага. Для полного учёта QP укажите в объекте также `setup_solver_calls` и `setup_iterations`, включая нули. Подготовка в фабрике входит в таймер. [Подробности измерения](../experiments/README.md)
 
 ## Примеры линейных контроллеров
 

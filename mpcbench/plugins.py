@@ -3,13 +3,18 @@
 import ast
 import builtins
 import importlib.util
+import inspect
 import sys
+from functools import partial
 from importlib.machinery import PathFinder, SourceFileLoader
 from pathlib import Path
 
 from .baselines import BASELINE, METHODS
 from .experiments import ROOT
 from .report import digest, hash_source_bytes
+
+
+HOOK_ARGUMENTS = {"create_controller": ("model", "rng"), "solve_collision": ("case", "emit", "rng")}
 
 
 class _CurrentSource(SourceFileLoader):
@@ -154,7 +159,7 @@ def _declared_hooks(source):
             hooks.add(node.id)
         elif not isinstance(node, (ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
             pending.extend(ast.iter_child_nodes(node))
-    return hooks & {"create_controller", "solve_collision"}
+    return hooks & HOOK_ARGUMENTS.keys()
 
 
 class _MissingHook(ValueError):
@@ -163,6 +168,31 @@ class _MissingHook(ValueError):
 
 def _module_name(entry, fingerprint):
     return "mpcbench_plugin_" + digest(str(entry) + fingerprint)
+
+
+def _validate_hook(callback, hook):
+    arguments = HOOK_ARGUMENTS.get(hook)
+    if arguments is None:
+        return
+    expected = f"{hook}({', '.join(arguments)})"
+    target, positional, keywords = callback, arguments, {}
+    while isinstance(target, partial) and type(target).__call__ is partial.__call__:
+        positional = (*target.args, *positional)
+        keywords = {**target.keywords, **keywords}
+        target = target.func
+    # A synchronous decorator can run its __wrapped__ coroutine or consume its generator.
+    implementation = target if inspect.isroutine(target) else type(target).__call__
+    if (inspect.iscoroutinefunction(implementation) or inspect.isasyncgenfunction(implementation)
+            or inspect.isgeneratorfunction(implementation)):
+        raise TypeError(f"{expected} must be synchronous. Coroutine and generator functions cannot serve as hooks.")
+    try:
+        signature = inspect.signature(target, follow_wrapped=False)
+    except (TypeError, ValueError):
+        return  # Some native extensions implement a callable without publishing a Python signature.
+    try:
+        signature.bind(*positional, **keywords)
+    except TypeError as exc:
+        raise TypeError(f"cannot call {expected} with {len(arguments)} positional arguments: {exc}") from exc
 
 
 def load_plugin(entry, source, fingerprint, hook="create_controller", *, snapshot=None):
@@ -180,9 +210,10 @@ def load_plugin(entry, source, fingerprint, hook="create_controller", *, snapsho
     loader.exec_module(module)
     factory = getattr(module, hook, None)
     if not callable(factory):
-        if any(callable(getattr(module, key, None)) for key in ("create_controller", "solve_collision") if key != hook):
+        if any(callable(getattr(module, key, None)) for key in HOOK_ARGUMENTS if key != hook):
             return None  # a valid method for the other experiment type
         raise _MissingHook(f"{entry.name} must export {hook}")
+    _validate_hook(factory, hook)
     return factory
 
 
@@ -250,7 +281,7 @@ def controllers(config, *, builtins=METHODS, baseline=BASELINE, defaults=None, h
         try:
             factory = load_plugin(entry, source, fingerprint, hook, snapshot=snapshot)
         except (Exception, SystemExit) as exc:
-            if not requested and _declared_hooks(source) == {"create_controller", "solve_collision"} - {hook}:
+            if not requested and _declared_hooks(source) == HOOK_ARGUMENTS.keys() - {hook}:
                 continue
             if not requested and isinstance(exc, _MissingHook):
                 missing_hooks[name] = entry

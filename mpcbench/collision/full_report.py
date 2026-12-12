@@ -247,9 +247,11 @@ def print_results_preview(out):
     for row in rows:
         grouped[row["mode"], row["method"]].append(row)
     single = len({r["recording"] for r in rows}) == 1
+    has_gap_times = single and "p95_first_gap_ms" in rows[0]
     print(
         "mode         method                 at epsilon / attempted   paired trials"
-        + ("   p95 to epsilon (ms)   paired speedup" if single else "")
+        + ("   p95 to epsilon (ms)" if has_gap_times else "")
+        + ("   paired speedup" if single else "")
     )
     for (mode, method), values in sorted(grouped.items()):
         hits = sum(int(r["at_gap"]) for r in values)
@@ -264,12 +266,30 @@ def print_results_preview(out):
                 if row["median_paired_gap_speedup"]
                 else "-"
             )
-            measurements = f"   {p95:>19}   {speed:>14}"
+            measurements = (f"   {p95:>19}" if has_gap_times else "") + f"   {speed:>14}"
         print(f"{mode:<12} {method:<21} {hits:>8} / {attempts:<11} {pairs:>10}{measurements}")
+        if mode == "closed-loop":
+            finished = sum(int(r["complete_segments"]) for r in values)
+            segments = sum(int(r["track_segments"]) for r in values)
+            reasons = []
+            for key in (
+                "collisions",
+                "no_timely_action",
+                "margin_breaches",
+                "method_error_stops",
+                "single_observation_segments",
+            ):
+                count = sum(int(r.get(key) or 0) for r in values)
+                if count:
+                    reasons.append(f"{key}={count}")
+            print(
+                f"  Complete track segments: {finished}/{segments}"
+                + (f" ({', '.join(reasons)})" if reasons else "")
+            )
         first_error = next((r for r in values if r.get("first_error")), None)
         if first_error:
             print(f"  {first_error['recording']} / {first_error['first_error']}")
-    print(f"Per-recording timings and solver work: {path.resolve()}")
+    print(f"Per-recording report: {path.resolve()}")
 
 
 def _read_only(path):
@@ -382,6 +402,8 @@ def show_status(path):
     print(f"Committed method calls: {sum(counts.values())}")
     if state == "complete":
         print(f"Method errors: {manifest.get('method_errors', 0)}")
+        if manifest.get("uncalibrated_recordings"):
+            print(f"Recordings without metric calibration: {manifest['uncalibrated_recordings']}")
     schedule = manifest.get("schedule", {})
     if "replay" in manifest.get("modes", ()) and "replay_trials" in schedule:
         print(f"Planned replay calls: {schedule['replay_trials']}")

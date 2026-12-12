@@ -1,16 +1,87 @@
 import csv
+import inspect
+import io
 import subprocess
 import sys
 import unittest
+from contextlib import redirect_stderr
 from dataclasses import replace
+from fractions import Fraction
+from functools import wraps
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
-from mpcbench.experiments import ROOT, Experiment
+from mpcbench.__main__ import main
+from mpcbench.collision.problem import Tolerances, read_suite
+from mpcbench.collision.trial import trial
+from mpcbench.experiments import DATA, ROOT, Experiment
 from mpcbench.plugins import default_method_names, plugin_fingerprint, require_loadable, resolve_methods
 
 
 class PluginHandoffTests(unittest.TestCase):
+    def test_count_rejects_incompatible_hooks_before_preparing_recordings(self):
+        broken = {
+            "wrong_arity": "def solve_collision(case): pass",
+            "keyword_only": "def solve_collision(case, emit, *, rng): pass",
+            "coroutine": "async def solve_collision(*args): pass",
+            "generator": "def solve_collision(*args): yield 0",
+            "async_generator": "async def solve_collision(*args): yield 0",
+            "callable_partial": ("from functools import partial\nclass Solver:\n"
+                                 "    async def __call__(self, team, *args): pass\n"
+                                 "solve_collision = partial(Solver(), 'team')"),
+            "decorated": ("from functools import wraps\ndef inner(*args): pass\n"
+                          "@wraps(inner)\nasync def solve_collision(*args): return inner(*args)"),
+        }
+        valid = {
+            "variadic": "def solve_collision(*args): return len(args)",
+            "configured": ("from functools import partial\ndef solver(label, case, emit, rng): return label\n"
+                           "solve_collision = partial(solver, 3)"),
+            "native": "import numpy as np\nsolve_collision = np.frompyfunc(lambda x, y, z: 3, 3, 1)",
+            "sync_adapter": ("import asyncio\nfrom functools import wraps\nasync def inner(case): return 3\n"
+                             "@wraps(inner)\ndef solve_collision(*args): return asyncio.run(inner(args[0]))"),
+            "consumes_generator": ("from functools import wraps\ndef inner(case): yield 3\n"
+                                   "@wraps(inner)\ndef solve_collision(case, emit, rng): return next(inner(case))"),
+        }
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            for name, source in {**broken, **valid}.items():
+                (root / f"{name}.py").write_text(source, encoding="utf-8")
+            spec = Experiment(task="navigation", methods_dir=root, methods=tuple(valid))
+            methods, info = resolve_methods(spec)
+            require_loadable(info)
+            for name in valid:
+                self.assertEqual(methods[name](None, None, None), 3, name)
+            _, catalog = resolve_methods(spec, all_methods=True)
+            with patch("mpcbench.collision.full_run.prepare") as prepare, redirect_stderr(io.StringIO()) as errors:
+                with self.assertRaises(SystemExit) as failure:
+                    main(["--experiment", "navigation-full", "--methods-dir", str(root), "--count",
+                          "--scenario", "navground-cross-00000", "--ego", "0", "--frame", "100"])
+            self.assertEqual(failure.exception.code, 2)
+            prepare.assert_not_called()
+            for name in broken:
+                self.assertIn(f"{name}: {catalog[name]['load_error']}", errors.getvalue())
+
+    def test_dynamically_returned_coroutines_and_generators_are_method_errors(self):
+        async def deferred():
+            return "finished"
+
+        async def stream():
+            yield "finished"
+
+        _, scenes = read_suite(DATA / "collision" / "smoke.json.gz")
+        case = scenes[0].windows[0]
+        coroutine = deferred()
+        for value in (coroutine, stream(), (n for n in range(1))):
+            @wraps(deferred)
+            def wrapper(*args):
+                return value
+
+            row, _, _ = trial(case, case.rational(), wrapper, Tolerances(), Fraction(".001"), 100, 1)
+            self.assertEqual(row["outcome"], "error")
+            self.assertIn(f"solve_collision returned {type(value).__name__}", row["error"])
+        self.assertEqual(inspect.getcoroutinestate(coroutine), inspect.CORO_CLOSED)
+
     def test_listing_selection_and_preflight_use_the_same_methods(self):
         with TemporaryDirectory() as folder:
             catalog = Path(folder)
