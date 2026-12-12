@@ -1,12 +1,9 @@
 """Replay complete source timelines, or run one closed loop per continuous ego track."""
 
-import csv
 import json
 import os
 import random
-import sqlite3
-from collections import Counter, defaultdict
-from contextlib import closing
+from collections import Counter
 from datetime import datetime, timezone
 from fractions import Fraction
 from pathlib import Path
@@ -14,10 +11,14 @@ from pathlib import Path
 import numpy as np
 
 from ..experiments import ROOT
-from ..plugins import controllers
-from ..report import digest, git_output, machine, source_hash, source_tree_hash, write_json
-from .baselines import DEFAULTS, METHODS
+from ..plugins import require_loadable, resolve_methods
+from ..report import digest, machine, source_hash, source_tree_hash, write_json
 from .benchmark import classify_fixed
+from .checkpoints import Progress, decode_checkpoint, encode_checkpoint, report_hashes, run_session
+from .full_report import coverage, export_summary, print_results_preview
+from .full_selection import (
+    check_frame_bounds, list_egos, needs_timeline, plan_schedule, print_schedule, report_preparation,
+)
 from .model import SOLVER_SETTINGS
 from .problem import Tolerances
 from .recordings import (
@@ -27,12 +28,15 @@ from .recordings import (
     load_catalog,
     prepare,
     select_recordings,
-    verify_originals,
 )
 from .trial import trial
 
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS run_info (
+ singleton INTEGER PRIMARY KEY CHECK(singleton=1), id TEXT NOT NULL, signature TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS finished_recordings (
+ recording TEXT PRIMARY KEY, blocks INTEGER NOT NULL, coverage TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS recordings (
  id TEXT PRIMARY KEY, source TEXT, family TEXT, group_id TEXT, units TEXT, tracks INTEGER,
  observations INTEGER, first_frame INTEGER, last_frame INTEGER, native_intervals INTEGER, status TEXT,
@@ -100,7 +104,8 @@ def insert_trial(db, key, frame, name, case, row, actual):
 
 
 def evaluate_track(
-    db, recording, ego, frames, key, methods, horizon, epsilon, budget, algorithm_seed, order_seed
+    db, recording, ego, frames, key, methods, horizon, epsilon, budget, algorithm_seed, order_seed,
+    progress_report, repeats,
 ):
     """Checkpoint paired native frames, including individual closed-loop controller states."""
     rid, actor, start, mode, rep = key
@@ -121,13 +126,17 @@ def evaluate_track(
         key,
     ).fetchone()
     if progress:
-        snapshot = json.loads(progress[1])
+        snapshot = decode_checkpoint(key, *progress)
+        if snapshot["stop_frame"] != frames.stop or not frames.start < progress[0] < frames.stop:
+            raise ValueError(f"saved checkpoint frame differs from the selected track for {key}")
         states = {name: (np.asarray(p), np.asarray(v)) for name, (p, v) in snapshot["states"].items()}
         outcomes = snapshot["outcomes"]
         attempted, executed, errors, costs = (
             Counter(snapshot[k]) for k in ("attempted", "executed", "errors", "costs")
         )
         remaining = range(progress[0], frames.stop)
+    committed_attempts = sum(attempted.values())
+    next_frame = remaining.start
     for frame in remaining:
         names = [name for name in methods if outcomes[name] == "complete"]
         if not names:
@@ -138,9 +147,10 @@ def evaluate_track(
         pending = []
         for name in names:
             case = replay_case or recording.case(ego, frame, horizon, states.get(name))
+            rational = exact if exact is not None else case.rational()
             row, _, action = trial(
                 case,
-                exact or case.rational(),
+                rational,
                 methods[name],
                 tol,
                 epsilon,
@@ -155,6 +165,8 @@ def evaluate_track(
             attempted[name] += 1
             errors[name] += int(row["error"] is not None)
             if mode == "closed-loop":
+                # Each method sees its own state. The offline proof belongs to this input alone.
+                classify_fixed([row], case, rational, tol)
                 if action is None:
                     failed = row["error_ms"] is not None and row["error_ms"] <= row["deadline_ms"]
                     outcomes[name] = "method_error" if failed else "no_certified_action_at_deadline"
@@ -178,8 +190,10 @@ def evaluate_track(
             classify_fixed([item[2] for item in pending], replay_case, exact, tol)
         for name, case, row, actual in pending:
             insert_trial(db, key, frame, name, case, row, actual)
+        next_frame = frame + 1
         if (frame - frames.start + 1) % CHECKPOINT_FRAMES == 0 and frame + 1 < frames.stop:
             snapshot = dict(
+                stop_frame=frames.stop,
                 states={name: (p.tolist(), v.tolist()) for name, (p, v) in states.items()},
                 outcomes=outcomes,
                 attempted=attempted,
@@ -189,9 +203,12 @@ def evaluate_track(
             )
             db.execute(
                 "INSERT OR REPLACE INTO progress VALUES (?,?,?,?,?,?,?)",
-                (*key, frame + 1, json.dumps(snapshot, allow_nan=False)),
+                (*key, next_frame, encode_checkpoint(key, next_frame, snapshot)),
             )
             db.commit()
+            total = sum(attempted.values())
+            progress_report.committed(key, next_frame, total - committed_attempts)
+            committed_attempts = total
     for name in methods:
         cost = costs[name] if mode == "closed-loop" and outcomes[name] == "complete" else None
         db.execute(
@@ -202,6 +219,11 @@ def evaluate_track(
     db.execute(
         "DELETE FROM progress WHERE recording=? AND ego=? AND segment=? AND mode=? AND repeat=?", key
     )
+    if mode == "replay" and rep == repeats and repeats > 1:
+        # Publish cross-repeat evidence in the same transaction as the final completion marker.
+        reconcile_replays(db, rid, actor, start)
+    db.commit()
+    progress_report.committed(key, next_frame, sum(attempted.values()) - committed_attempts)
 
 
 def reconcile_replays(db, rid, actor, start):
@@ -220,163 +242,6 @@ def reconcile_replays(db, rid, actor, start):
     )
 
 
-def export_summary(db, path, methods, modes):
-    query = """SELECT e.recording,r.source,r.family,r.group_id,e.mode,e.method,
-               count(*),sum(e.planned),sum(e.attempted),sum(e.executed),sum(e.errors),sum(e.outcome='complete'),
-               sum(e.outcome='physical_collision'),sum(e.outcome='no_certified_action_at_deadline'),
-               sum(e.outcome='safety_margin_breach'),sum(e.outcome='method_error'),sum(e.outcome='single_observation')
-               FROM episodes e JOIN recordings r ON e.recording=r.id
-               GROUP BY e.recording,e.mode,e.method ORDER BY e.recording,e.mode,e.method"""
-    times_query = """SELECT t.total_ms,t.first_gap_ms,t.outcome,b.first_gap_ms,b.outcome,t.case_status,t.U
-                    FROM trials t LEFT JOIN trials b ON b.recording=t.recording AND b.ego=t.ego AND b.segment=t.segment
-                    AND b.frame=t.frame AND b.mode=t.mode AND b.repeat=t.repeat AND b.method='full-soc'
-                    WHERE t.recording=? AND t.mode=? AND t.method=?"""
-    temp = path.with_suffix(".tmp")
-    with temp.open("w", encoding="utf-8", newline="") as stream:
-        writer = csv.writer(stream)
-        writer.writerow(
-            (
-                "recording",
-                "source",
-                "family",
-                "group",
-                "mode",
-                "method",
-                "track_segments",
-                "planned",
-                "attempted",
-                "executed",
-                "errors",
-                "complete_segments",
-                "collisions",
-                "no_timely_action",
-                "margin_breaches",
-                "method_error_stops",
-                "single_observation_segments",
-                "at_gap",
-                "p50_total_ms",
-                "p95_total_ms",
-                "paired_gap_trials",
-                "median_paired_gap_speedup",
-                "recording_status",
-                "feasible_candidates",
-                "witnessed_feasible",
-                "proved_infeasible",
-                "unresolved",
-                "false_infeasible",
-            )
-        )
-        for item in db.execute(query):
-            total, ratios, hits = [], [], 0
-            labels = Counter()
-            for elapsed, gap, outcome, ref, ref_outcome, label, upper in db.execute(
-                times_query, (item[0], item[4], item[5])
-            ):
-                total.append(elapsed)
-                hits += int(outcome == "certified_gap")
-                labels[label] += 1
-                labels["feasible"] += int(upper is not None)
-                labels["false_infeasible"] += int(outcome == "false_infeasible")
-                if item[4] == "replay" and outcome == ref_outcome == "certified_gap" and gap and ref:
-                    ratios.append(ref / gap)
-            qs = np.percentile(total, [50, 95]) if total else (None, None)
-            status = db.execute("SELECT status FROM recordings WHERE id=?", (item[0],)).fetchone()[0]
-            writer.writerow(
-                (
-                    *item,
-                    hits,
-                    *qs,
-                    len(ratios),
-                    float(np.median(ratios)) if ratios else None,
-                    status,
-                    *(
-                        labels[k]
-                        for k in (
-                            "feasible",
-                            "witnessed_feasible",
-                            "proved_infeasible",
-                            "unresolved",
-                            "false_infeasible",
-                        )
-                    ),
-                )
-            )
-        for (
-            rid,
-            source,
-            family,
-            group,
-            status,
-        ) in db.execute("""SELECT id,source,family,group_id,status FROM recordings AS r
-              WHERE NOT EXISTS (SELECT 1 FROM episodes AS e WHERE e.recording=r.id) ORDER BY id"""):
-            for mode in modes:
-                for method in methods:
-                    writer.writerow(
-                        (
-                            rid,
-                            source,
-                            family,
-                            group,
-                            mode,
-                            method,
-                            *([0] * 12),
-                            None,
-                            None,
-                            0,
-                            None,
-                            status,
-                            0,
-                            0,
-                            0,
-                            0,
-                            0,
-                        )
-                    )
-    temp.replace(path)
-    groups = defaultdict(list)
-    with path.open(encoding="utf-8", newline="") as stream:
-        for r in csv.DictReader(stream):
-            groups[r["source"], r["group"], r["mode"], r["method"]].append(r)
-    group_path = path.with_name("groups.csv")
-    temp = group_path.with_suffix(".tmp")
-    with temp.open("w", encoding="utf-8", newline="") as stream:
-        writer = csv.writer(stream)
-        writer.writerow(
-            (
-                "source",
-                "group",
-                "mode",
-                "method",
-                "recordings",
-                "recordings_with_attempts",
-                "attempts",
-                "paired_gap_trials",
-                "recordings_with_pairs",
-                "median_recording_gap_speedup",
-                "mean_recording_gap_success_fraction",
-            )
-        )
-        for key, views in sorted(groups.items()):
-            eligible = [r for r in views if int(r["attempted"])]
-            paired = [
-                float(r["median_paired_gap_speedup"]) for r in views if r["median_paired_gap_speedup"]
-            ]
-            rates = [int(r["at_gap"]) / int(r["attempted"]) for r in eligible]
-            writer.writerow(
-                (
-                    *key,
-                    len(views),
-                    len(eligible),
-                    sum(int(r["attempted"]) for r in eligible),
-                    sum(int(r["paired_gap_trials"]) for r in views),
-                    len(paired),
-                    float(np.median(paired)) if paired else None,
-                    float(np.mean(rates)) if rates else None,
-                )
-            )
-    temp.replace(group_path)
-
-
 def calibrations(path, rows):
     if path is None:
         return {}
@@ -393,145 +258,115 @@ def calibrations(path, rows):
     return result
 
 
-def coverage(rows, maps, path, inspected=None):
-    fields = (
-        "id",
-        "source",
-        "family",
-        "group",
-        "split",
-        "first",
-        "last",
-        "dt",
-        "tracks",
-        "observed_tracks",
-        "observations",
-        "intervals",
-        "isolated_points",
-        "duplicate_observations",
-        "units",
-        "source_path",
-        "source_sha256",
-        "homography_sha256",
-        "mismatched_frame_lists",
-        "same_view_as",
-        "identical_tracks",
-    )
-    metrics = (
-        "observed_positions",
-        "usable_metric_positions",
-        "usable_metric_intervals",
-        "acme_steps_above_5mps",
-        "acme_positions_outside_25m_box",
-    )
-    with path.open("w", encoding="utf-8", newline="") as stream:
-        writer = csv.DictWriter(stream, fieldnames=(*fields, "calibration_status", *metrics))
-        writer.writeheader()
-        for r in rows:
-            status = (
-                "supplied"
-                if r["id"] in maps
-                else "verified_same_view"
-                if "shared_homography" in r
-                else "available"
-                if r["units"] == "m"
-                else "missing"
+def register_recording(db, record, selected_ego, frame, metric_intervals):
+    """Commit the complete participant inventory, then return the requested metric segments."""
+    raw = record.row
+    segments = [
+        segment for segment in record.segments
+        if record.metric and (selected_ego is None or segment.name == selected_ego)
+        and (frame is None or segment.start <= frame < segment.last)
+    ]
+    selected_intervals = sum(s.last - s.start for s in segments) if frame is None else len(segments)
+    if not record.metric:
+        status = "missing_metric_calibration"
+    elif not metric_intervals:
+        status = "no_metric_intervals"
+    elif not selected_intervals:
+        status = "no_matching_decisions"
+    else:
+        status = "metric"
+    with db:
+        db.execute(
+            "INSERT OR REPLACE INTO recordings VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (raw["id"], raw["source"], raw["family"], raw["group"], "m" if record.metric else "pixel",
+             raw["tracks"], raw["observations"], raw["first"], raw["last"], raw["intervals"], status,
+             metric_intervals, selected_intervals),
+        )
+        for name, count in zip(record.ids, record.observation_counts, strict=True):
+            spans = record.by_actor[name]
+            valid = sum(len(s.xy) for s in spans)
+            if count == 0:
+                reason = "no_observations"
+            elif not spans:
+                reason = "no_unambiguous_position"
+            else:
+                reason = "metric" if record.metric else "missing_metric_calibration"
+            db.execute(
+                "INSERT OR REPLACE INTO participants VALUES (?,?,?,?,?,?,?)",
+                (raw["id"], name, int(count), valid, len(spans), valid - len(spans), reason),
             )
-            writer.writerow(
-                {
-                    **{k: r.get(k) for k in fields},
-                    "calibration_status": status,
-                    **((inspected or {}).get(r["id"], {})),
-                }
-            )
+    return segments
 
 
 def run(config, recipe, out, listing, options, thread_vars):
+
     cat = load_catalog(config.suite)
     rows = select_recordings(cat, config)
     if config.encounters:
-        raise ValueError(
-            "a complete recording can contain many encounters; use --source/--family/--scenario"
-        )
+        raise ValueError("a complete recording can contain many encounters; use --source/--family/--scenario")
+    count = options.get("count", False)
+    egos = options.get("list_egos", False)
+    resume = options.get("resume", False)
+    audit = options.get("audit", False)
+    originals = options.get("originals", False)
+    source_operation = options.get("prepare", False) or audit or originals
+    ego, frame = options.get("ego"), options.get("frame")
+    if resume and (listing or egos or count or source_operation):
+        raise ValueError("--resume continues a run. Use the original run options and --out without a listing, --count or --prepare/--audit.")
+    if (egos or listing) and (count or source_operation):
+        raise ValueError("Choose a listing, --count or --prepare/--audit in separate commands.")
+    if count and source_operation:
+        raise ValueError("Choose --count to plan a run or --prepare/--audit to verify its source files.")
+    if frame is not None and config.mode != "replay" and not egos:
+        raise ValueError("--frame selects a native replay decision; use --mode replay")
+    if source_operation and (frame is not None or ego is not None):
+        raise ValueError("--prepare/--audit selects whole recordings. Use --scenario, --family or --source.")
     if listing:
         for r in rows:
-            print(f"{r['id']}  {r['tracks']} participants  frames {r['first']}..{r['last']}  {r['units']}")
+            print(f"{r['id']}  {r['tracks']} participants  observation frames {r['first']}..{r['last']}  {r['units']}")
         return 0
     directory = Path(
         options.get("corpus_dir") or os.getenv("MPCBENCH_CORPUS_DIR") or ROOT / "results" / cat["release"]
     )
+    if resume:
+        if out is None:
+            raise ValueError("--resume needs the existing --out directory")
+        if not (out / "manifest.json").is_file() or not (out / "results.sqlite3").is_file():
+            raise ValueError(f"--resume needs a full-navigation manifest.json and results.sqlite3 in {out}")
+    elif out is not None and not count and not egos:
+        if out.exists():
+            hint = "Use a new --out directory." if source_operation else "Use a new --out or repeat the original run with --resume."
+            raise ValueError(f"Output directory already exists: {out}. {hint}")
+        if out.resolve() in (directory.resolve(), *directory.resolve().parents):
+            raise ValueError(f"--out {out} would contain the corpus cache. Use a separate result directory.")
+
     maps = calibrations(options.get("calibrations"), cat["recordings"])
-    need_records = bool(options.get("ego") or options.get("frame") is not None or maps)
-    if options.get("count"):
-        if need_records:
-            prepare(cat, rows, directory)
-        totals = Counter()
-        families = defaultdict(Counter)
-        for row in rows:
-            metric = row["units"] == "m" or row["id"] in maps
-            n = row["intervals"] if metric else 0
-            if metric and need_records:
-                record = Recording.load(row, directory, maps.get(row["id"]))
-                frame = options.get("frame")
-                n = sum(
-                    (s.last - s.start) if frame is None else int(s.start <= frame < s.last)
-                    for s in record.segments
-                    if options.get("ego") in (None, s.name)
-                )
-            values = dict(
-                recordings=1, metric=int(metric), native_observations=row["observations"], decisions=n
-            )
-            families[row["source"], row["family"]].update(values)
-            totals.update(values)
-        print(
-            "source/family                   recordings  metric   observations  replay decisions per method/repeat"
-        )
-        for name, c in [*(("/".join(k), v) for k, v in sorted(families.items())), ("TOTAL", totals)]:
-            print(
-                f"{name:30} {c['recordings']:>8} {c['metric']:>7} {c['native_observations']:>14} {c['decisions']:>16}"
-            )
+    check_frame_bounds(rows, maps, frame)
+    if egos:
+        prepare(cat, rows, directory)
+        list_egos(rows, maps, directory, ego, frame)
         return 0
-    prepare(cat, rows, directory, options.get("originals", False))
+    if source_operation:
+        prepare(cat, rows, directory, originals)
+        report_preparation(cat, config.suite, rows, maps, directory, out, audit=audit, originals=originals)
+        return 0
+    methods, plugins = resolve_methods(config)
+    require_loadable(plugins)
+    if resume:
+        # run_session checks the original schedule against the manifest and SQLite identity.
+        saved = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+        if not isinstance(saved, dict):
+            raise ValueError(f"Invalid navigation manifest in {out}")
+        schedule = saved.get("schedule", {})
+    else:
+        needed = [r for r in rows if needs_timeline(r, maps, ego, frame)] if count else rows
+        if needed:
+            prepare(cat, needed, directory)
+        families, schedule = plan_schedule(rows, maps, directory, ego, frame, config, methods)
+        if count:
+            print_schedule(families, schedule, methods, config.repeat)
+            return 0
     inspected = {}
-    if options.get("prepare") or options.get("audit") or options.get("originals"):
-        verified_originals = None
-        if options.get("audit"):
-            if options.get("originals"):
-                verified_originals = verify_originals(cat, directory)
-            for row in rows:
-                inspected[row["id"]] = Recording.load(row, directory, maps.get(row["id"])).coverage()
-        if out is not None:
-            out.mkdir(parents=True, exist_ok=False)
-            coverage(rows, maps, out / "coverage.csv", inspected)
-            write_json(
-                out / "manifest.json",
-                dict(
-                    state="complete",
-                    operation="audit" if options.get("audit") else "prepare",
-                    suite_sha256=file_hash(config.suite),
-                    verified_original_files=verified_originals,
-                    sources=cat["sources"],
-                    recordings=len(rows),
-                    tracks=sum(r["tracks"] for r in rows),
-                    observations=sum(r["observations"] for r in rows),
-                    calibrations={k: v.tolist() for k, v in maps.items()},
-                ),
-            )
-        print(
-            f"Verified {len(rows)} recordings, {sum(r['tracks'] for r in rows)} participant tracks, "
-            f"{sum(r['observations'] for r in rows)} observations. "
-            f"Metric calibration available for {sum(r['units'] == 'm' or r['id'] in maps for r in rows)} recordings."
-        )
-        return 0
-    frame = options.get("frame")
-    if frame is not None and config.mode != "replay":
-        raise ValueError("--frame selects a native replay decision; use --mode replay")
-    resume = options.get("resume", False)
-    if resume and out is None:
-        raise ValueError("--resume needs the existing --out directory")
-    methods, plugins = controllers(
-        config, builtins=METHODS, baseline="full-soc", defaults=DEFAULTS, hook="solve_collision"
-    )
     horizon = config.horizon or 32
     epsilon = Fraction(str(config.epsilon))
     order_seed = config.seed if config.order_seed is None else config.order_seed
@@ -540,11 +375,9 @@ def run(config, recipe, out, listing, options, thread_vars):
     out = out or ROOT / "results" / now.strftime("%Y%m%dT%H%M%S%fZ")
     if not resume:
         out.mkdir(parents=True, exist_ok=False)
-    elif not (out / "manifest.json").is_file() or not (out / "results.sqlite3").is_file():
-        raise ValueError("resume requires a full-navigation run with a manifest and database")
     spec = dict(
         task="navigation",
-        format_version=1,
+        format_version=2,
         suite_sha256=file_hash(config.suite),
         source_sha256=source_tree_hash(),
         lock_sha256=source_hash(ROOT / "uv.lock"),
@@ -557,6 +390,7 @@ def run(config, recipe, out, listing, options, thread_vars):
         seed=config.seed,
         order_seed=order_seed,
         repeat=config.repeat,
+        schedule=schedule,
         methods=list(methods),
         plugins=plugins,
         machine=machine(),
@@ -568,147 +402,65 @@ def run(config, recipe, out, listing, options, thread_vars):
         calibrations={k: v.tolist() for k, v in maps.items()},
         experiment={"file": recipe.name, "sha256": source_hash(recipe)} if recipe else None,
     )
-    signature = digest(json.dumps(spec, sort_keys=True, separators=(",", ":")))
-    with (
-        closing(sqlite3.connect(out / "writer.lock", timeout=0)) as lock,
-        closing(sqlite3.connect(out / "results.sqlite3")) as db,
-    ):
-        try:
-            lock.execute("BEGIN EXCLUSIVE")  # OS releases the lock on exit or a crash
-        except sqlite3.OperationalError as exc:
-            raise ValueError(f"cannot obtain exclusive run lock in {out}: {exc}") from exc
-        manifest_path = out / "manifest.json"
-        if resume:
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            if manifest["signature"] != signature:
-                raise ValueError("resume inputs, code, plugins, parameters or machine differ")
-        else:
-            tracked = git_output("status", "--porcelain")
-            manifest = dict(
-                spec,
-                signature=signature,
-                started_utc=now.isoformat(),
-                git_revision=git_output("rev-parse", "HEAD"),
-                git_dirty=None if tracked is None else bool(tracked),
-            )
-        manifest["state"] = "running"
-        write_json(manifest_path, manifest)
-        coverage(rows, maps, out / "coverage.csv")
-        db.executescript(SCHEMA)
+    with run_session(out, spec, resume, SCHEMA, options.get("_argv")) as (db, manifest, cached):
+        if cached:
+            print(f"Verified completed run. Results: {out.resolve()}")
+            print_results_preview(out)
+            return int(bool(manifest["method_errors"]))
+        progress_report = Progress(out, manifest["attempts"], schedule)
+        if not resume:
+            coverage(rows, maps, out / "coverage.csv")
+        finished = {rid: json.loads(data) for rid, data in db.execute(
+            "SELECT recording,coverage FROM finished_recordings"
+        )}
         ordered = list(rows)
         random.Random(order_seed).shuffle(ordered)
-        matched_ego = False
-        matching_decision = False
-        for raw in ordered:
+        unfinished = [row for row in ordered if row["id"] not in finished]
+        if resume and unfinished:
+            prepare(cat, unfinished, directory)
+        inspected.update(finished)
+        for raw in unfinished:
             record = Recording.load(raw, directory, maps.get(raw["id"]))
             inspected[raw["id"]] = record.coverage()
-            selected = [a for a in record.ids if not options.get("ego") or a == options["ego"]]
-            matched_ego |= bool(selected)
-            n_metric = sum(s.last - s.start for s in record.segments) if record.metric else 0
-            n_selected = (
-                sum(
-                    s.last - s.start if frame is None else int(s.start <= frame < s.last)
-                    for a in selected
-                    for s in record.by_actor[a]
-                )
-                if record.metric
-                else 0
-            )
-            status = (
-                "missing_metric_calibration"
-                if not record.metric
-                else "no_metric_intervals"
-                if not n_metric
-                else "no_matching_decisions"
-                if not n_selected
-                else "metric"
-            )
+            segments = register_recording(db, record, options.get("ego"), frame,
+                                          inspected[raw["id"]]["usable_metric_intervals"])
+            for ego in segments:
+                frames = range(ego.start, ego.last) if frame is None else range(frame, frame + 1)
+                for rep in range(1, config.repeat + 1):
+                    for mode in modes:
+                        key = (raw["id"], ego.name, ego.start, mode, rep)
+                        evaluate_track(db, record, ego, frames, key, methods, horizon, epsilon,
+                                       config.deadline_ms, config.seed, order_seed, progress_report,
+                                       config.repeat)
             with db:
                 db.execute(
-                    "INSERT OR REPLACE INTO recordings VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (
-                        raw["id"],
-                        raw["source"],
-                        raw["family"],
-                        raw["group"],
-                        "m" if record.metric else "pixel",
-                        raw["tracks"],
-                        raw["observations"],
-                        raw["first"],
-                        raw["last"],
-                        raw["intervals"],
-                        status,
-                        n_metric,
-                        n_selected,
-                    ),
+                    "INSERT INTO finished_recordings VALUES (?,?,?)",
+                    (raw["id"], len(segments) * config.repeat * len(modes),
+                     json.dumps(inspected[raw["id"]], allow_nan=False)),
                 )
-                for name, count in zip(record.ids, record.observation_counts, strict=True):
-                    spans = record.by_actor[name]
-                    valid_count = sum(len(s.xy) for s in spans)
-                    reason = (
-                        "no_observations"
-                        if count == 0
-                        else "no_unambiguous_position"
-                        if not spans
-                        else "missing_metric_calibration"
-                        if not record.metric
-                        else "metric"
-                    )
-                    db.execute(
-                        "INSERT OR REPLACE INTO participants VALUES (?,?,?,?,?,?,?)",
-                        (
-                            raw["id"],
-                            name,
-                            int(count),
-                            valid_count,
-                            len(spans),
-                            valid_count - len(spans),
-                            reason,
-                        ),
-                    )
-            if not record.metric:
-                continue
-            for actor in selected:
-                for ego in record.by_actor[actor]:
-                    if frame is not None and not ego.start <= frame < ego.last:
-                        continue
-                    frames = range(ego.start, ego.last) if frame is None else range(frame, frame + 1)
-                    matching_decision |= bool(frames)
-                    for rep in range(1, config.repeat + 1):
-                        for mode in modes:
-                            key = (raw["id"], actor, ego.start, mode, rep)
-                            with db:
-                                evaluate_track(
-                                    db,
-                                    record,
-                                    ego,
-                                    frames,
-                                    key,
-                                    methods,
-                                    horizon,
-                                    epsilon,
-                                    config.deadline_ms,
-                                    config.seed,
-                                    order_seed,
-                                )
-                    if "replay" in modes and config.repeat > 1:
-                        with db:
-                            reconcile_replays(db, raw["id"], actor, ego.start)
-        if options.get("ego") and not matched_ego:
-            raise ValueError("the requested ego is absent from the selected recordings")
-        if frame is not None and not matching_decision:
-            raise ValueError("no selected metric ego has a consecutive observation at the requested frame")
+        totals = {mode: (planned, tried) for mode, planned, tried in db.execute(
+            "SELECT mode,sum(planned),sum(attempted) FROM episodes GROUP BY mode"
+        )}
+        replay_planned, replay_tried = totals.get("replay", (0, 0))
+        closed_planned, closed_tried = totals.get("closed-loop", (0, 0))
+        if (replay_planned != schedule["replay_trials"] or replay_tried != replay_planned
+                or closed_planned != schedule["closed_loop_max_trials"] or closed_tried > closed_planned):
+            raise ValueError(f"committed episode totals {totals} differ from planned schedule {schedule}")
         export_summary(db, out / "summary.csv", methods, modes)
         coverage(rows, maps, out / "coverage.csv", inspected)
-        attempts, errors = db.execute("SELECT count(*),count(error) FROM trials").fetchone()
+        attempts = replay_tried + closed_tried
+        errors = db.execute("SELECT coalesce(sum(errors),0) FROM episodes").fetchone()[0]
         missing = db.execute(
             "SELECT count(*) FROM recordings WHERE status='missing_metric_calibration'"
         ).fetchone()[0]
         manifest.update(
-            state="complete", attempts=attempts, method_errors=errors, uncalibrated_recordings=missing
+            state="complete", attempts=attempts, method_errors=errors, uncalibrated_recordings=missing,
+            replay_attempts=replay_tried, closed_loop_attempts=closed_tried, reports_sha256=report_hashes(out),
+            finished_utc=datetime.now(timezone.utc).isoformat(),
         )
-        write_json(manifest_path, manifest)
+        write_json(out / "manifest.json", manifest)
     print(
         f"{attempts} attempted decisions, {errors} method errors, {missing} views without metric calibration. Results: {out.resolve()}"
     )
+    print_results_preview(out)
     return int(bool(errors))

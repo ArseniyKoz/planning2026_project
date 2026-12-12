@@ -3,17 +3,18 @@
 import json
 import os
 import random
+import sys
 from collections import defaultdict
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from fractions import Fraction
+from itertools import chain
 
 import numpy as np
 
 from ..experiments import ROOT, suite_path
-from ..plugins import controllers
+from ..plugins import resolve_methods
 from ..report import digest, git_output, machine, source_hash, source_tree_hash, write_csv, write_json
-from .baselines import DEFAULTS, METHODS
 from .checker import BoundChecker, Tolerances
 from .model import SOLVER_SETTINGS
 from .problem import read_suite
@@ -111,7 +112,7 @@ def run(config, recipe, out, listing, thread_vars):
     suite_hash = digest(json.dumps(doc, sort_keys=True, separators=(",", ":")))
     split, revisions = doc["split"], doc["sources"]
     del doc
-    methods, plugins = controllers(config, builtins=METHODS, baseline="full-soc", defaults=DEFAULTS, hook="solve_collision")
+    methods, plugins = resolve_methods(config)
     now = datetime.now(timezone.utc)
     out = out or ROOT / "results" / now.strftime("%Y%m%dT%H%M%S%fZ")
     if out.exists():
@@ -173,5 +174,12 @@ def run(config, recipe, out, listing, thread_vars):
             print(f"{name}: {sum(r['outcome']=='complete' for r in rows)}/{len(rows)} local rollouts complete")
     manifest.update(state="complete", replay_trials=len(fixed), navigation_episodes=len(navigation))
     write_json(out / "manifest.json", manifest)
+    failures = {}
+    for row in chain(fixed, local):
+        if row["error"] is not None:
+            failures.setdefault(row["method"], row)
+    for method, row in failures.items():
+        print(f"{method} failed on {row['scenario']} ({row['mode']}, step {row['step']}): {row['error']}",
+              file=sys.stderr)
     print(f"Results: {out.resolve()}")
-    return int(any(r["error"] is not None for r in [*fixed, *local]))
+    return int(bool(failures))

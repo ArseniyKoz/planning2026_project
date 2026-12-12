@@ -51,6 +51,8 @@ def load_catalog(path):
             or row["intervals"] < 0
         ):
             raise ValueError(f"invalid recording entry: {row['id']}")
+    if {r["pack"] for r in rows} != names:
+        raise ValueError("the catalogue contains a pack without any recordings")
     return catalog
 
 
@@ -62,9 +64,15 @@ def select_recordings(catalog, config):
         ("id", config.scenarios),
     ):
         if selected:
-            missing = set(selected) - {r[field] for r in rows}
+            available = {r[field] for r in rows}
+            missing = set(selected) - available
             if missing:
-                raise ValueError(f"unknown recording {field}: {sorted(missing)}")
+                hint = (
+                    "use --list-scenarios with the same filters"
+                    if field == "id"
+                    else "available: " + ", ".join(sorted(available))
+                )
+                raise ValueError(f"unknown recording {field}: {sorted(missing)}; {hint}")
             rows = [r for r in rows if r[field] in selected]
     return rows
 
@@ -77,20 +85,43 @@ def file_hash(path):
 def verify_originals(catalog, directory):
     """Compare every original observation/calibration/YAML with its pinned source digest."""
     expected = {}
+
+    def remember(path, digest):
+        if path in expected and expected[path] != digest:
+            raise ValueError(f"{path}: conflicting original source digests in the catalogue")
+        expected[path] = digest
+
     for row in catalog["recordings"]:
         if row["source"] == "navground":
-            expected[f"navground_examples_yaml/experiment/{row['family']}.yaml"] = row["source_sha256"]
+            remember(f"navground_examples_yaml/experiment/{row['family']}.yaml", row["source_sha256"])
         else:
-            expected[row["source_path"]] = row["source_sha256"]
+            remember(row["source_path"], row["source_sha256"])
             for kind in ("homography", "intrinsics"):
                 if path := row.get(kind + "_path"):
-                    expected[path] = row[kind + "_sha256"]
+                    remember(path, row[kind + "_sha256"])
     with zipfile.ZipFile(directory / catalog["originals"]["name"]) as archive:
         for path, digest in expected.items():
             with archive.open(path) as file:
                 if hashlib.file_digest(file, "sha256").hexdigest() != digest:
                     raise ValueError(f"{path}: original source digest mismatch")
     return len(expected)
+
+
+def verify_pack_inventory(catalog, selected, directory):
+    """Check all recording names in each audited pack, even for a filtered audit."""
+    needed = {r["pack"] for r in selected}
+    expected = {name: set() for name in needed}
+    for r in catalog["recordings"]:
+        if r["pack"] in needed:
+            expected[r["pack"]].add(r["id"] + ".npz")
+    for name in sorted(needed):
+        try:
+            with zipfile.ZipFile(directory / name) as archive:
+                entries = [member for member in archive.namelist() if member.endswith(".npz")]
+        except zipfile.BadZipFile as exc:
+            raise ValueError(f"{name}: unreadable recording pack") from exc
+        if len(entries) != len(expected[name]) or set(entries) != expected[name]:
+            raise ValueError(f"{name}: archive members differ from the recording catalogue")
 
 
 def prepare(catalog, rows, directory, originals=False):
@@ -149,6 +180,50 @@ class Segment:
         return self.start + len(self.xy) - 1
 
 
+def _array_inventory(data, coords):
+    ids, offsets, frames = (data[key] for key in ("ids", "offsets", "frames"))
+    if ids.ndim != 1 or len(set(ids)) != len(ids):
+        raise ValueError("expected unique participant IDs")
+    if (
+        offsets.shape != (len(ids) + 1,)
+        or offsets.dtype.kind not in "iu"
+        or offsets[0] != 0
+        or np.any(offsets[1:] < offsets[:-1])
+    ):
+        raise ValueError("invalid participant observation offsets")
+    if (
+        frames.ndim != 1
+        or frames.dtype.kind not in "iu"
+        or not len(frames)
+        or offsets[-1] != len(frames)
+        or data[coords].shape != (len(frames), 2)
+    ):
+        raise ValueError("positions, frames and participant offsets have different lengths")
+    if (
+        data["radii"].shape != (len(ids),)
+        or not np.isfinite(data["radii"]).all()
+        or np.any(data["radii"] <= 0)
+    ):
+        raise ValueError("participant radii must be finite and positive")
+    if data["period"].shape != (2,) or not np.isfinite(data["period"]).all() or np.any(data["period"] < 0):
+        raise ValueError("invalid periodic world dimensions")
+    walls = data["walls"]
+    if walls.ndim != 2 or walls.shape[1] != 3 or not np.isfinite(walls).all():
+        raise ValueError("invalid wall geometry")
+    h = data["homography"]
+    if h.shape not in ((0, 3), (3, 3)) or (
+        len(h) and (not np.isfinite(h).all() or np.linalg.matrix_rank(h) != 3)
+    ):
+        raise ValueError("invalid stored homography")
+    return dict(
+        tracks=len(ids),
+        observations=len(frames),
+        observed_tracks=int(np.count_nonzero(np.diff(offsets))),
+        first=int(frames.min()),
+        last=int(frames.max()),
+    )
+
+
 class Recording:
     def __init__(self, row, data, calibration=None):
         self.row = row
@@ -170,6 +245,7 @@ class Recording:
         # splits the metric track rather than inventing a connecting trajectory.
         self.segments = []
         self.by_actor = {name: [] for name in self.ids}
+        duplicate_observations = 0
         for i, name in enumerate(self.ids):
             first, end = data["offsets"][i : i + 2]
             frames, positions = data["frames"][first:end], xy[first:end]
@@ -178,9 +254,9 @@ class Recording:
             if not len(frames):
                 continue
             duplicates = np.diff(frames) == 0
-            good = (
-                np.isfinite(positions).all(axis=1) & ~np.r_[False, duplicates] & ~np.r_[duplicates, False]
-            )
+            ambiguous = np.r_[False, duplicates] | np.r_[duplicates, False]
+            duplicate_observations += int(np.count_nonzero(ambiguous))
+            good = np.isfinite(positions).all(axis=1) & ~ambiguous
             frames, positions = frames[good], positions[good]
             limits = np.r_[0, np.flatnonzero(np.diff(frames) != 1) + 1, len(frames)]
             for lo, hi in zip(limits[:-1], limits[1:]):
@@ -197,19 +273,35 @@ class Recording:
                 self.segments.append(segment)
         self.starts = np.array([s.start for s in self.segments])
         self.ends = np.array([s.last for s in self.segments])
+        self.duplicate_observations = duplicate_observations
         if calibration is None and sum(s.last - s.start for s in self.segments) != row["intervals"]:
             raise ValueError(f"{row['id']}: decoded timeline differs from the catalogue")
 
     @classmethod
     def load(cls, row, directory, calibration=None):
-        with zipfile.ZipFile(directory / row["pack"]) as archive:
-            data = archive.read(row["id"] + ".npz")
-        if hashlib.sha256(data).hexdigest() != row["sha256"]:
-            raise ValueError(f"{row['id']}: recording checksum mismatch")
-        with np.load(io.BytesIO(data), allow_pickle=False) as arrays:
-            coords = "undistorted_xy" if "undistorted_xy" in arrays.files else "xy"
-            keys = ("ids", "offsets", "frames", "radii", "walls", "period", "homography", coords)
-            return cls(row, {k: arrays[k] for k in keys}, calibration)
+        try:
+            with zipfile.ZipFile(directory / row["pack"]) as archive:
+                payload = archive.read(row["id"] + ".npz")
+            if hashlib.sha256(payload).hexdigest() != row["sha256"]:
+                raise ValueError("recording checksum mismatch")
+            with np.load(io.BytesIO(payload), allow_pickle=False) as arrays:
+                coords = "undistorted_xy" if "undistorted_xy" in arrays.files else "xy"
+                keys = ("ids", "offsets", "frames", "radii", "walls", "period", "homography", coords)
+                data = {k: arrays[k] for k in keys}
+                if coords != "xy" and arrays["xy"].shape != data[coords].shape:
+                    raise ValueError("raw and corrected observations have different shapes")
+            actual = _array_inventory(data, coords)
+            actual["bytes"] = len(payload)
+            record = cls(row, data, calibration)
+            actual["duplicate_observations"] = record.duplicate_observations
+            if calibration is None:
+                actual["isolated_points"] = sum(len(s.xy) == 1 for s in record.segments)
+            for key, value in actual.items():
+                if key in row and row[key] != value:
+                    raise ValueError(f"catalogue {key}={row[key]}, decoded {value}")
+            return record
+        except (KeyError, ValueError, zipfile.BadZipFile) as exc:
+            raise ValueError(f"{row['id']}: {exc}") from exc
 
     def coverage(self):
         counts = dict(

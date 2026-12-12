@@ -19,7 +19,7 @@ for key in THREAD_VARS:
 
 from .baselines import BASELINE, METHODS, RECOVERY_SETTINGS, SOLVER_SETTINGS
 from .experiments import EXPERIMENTS, ROOT, Experiment, read_experiment, suite_path
-from .plugins import controllers
+from .plugins import default_method_names, plugin_fingerprint, resolve_methods
 from .report import digest, git_output, machine, pair_with_baseline, source_hash, source_tree_hash
 from .report import summaries, write_csv, write_json
 from .runner import BOUND_TOL, run_episode
@@ -27,13 +27,16 @@ from .scenarios import read_suite
 
 
 def parser():
-    p = argparse.ArgumentParser(description="Compare MPC computation and control quality.",
+    p = argparse.ArgumentParser(prog="python -m mpcbench", description="Compare MPC computation and control quality.",
                                 argument_default=argparse.SUPPRESS)
     p.add_argument("--experiment", help="experiment name or path to a TOML file")
     p.add_argument("--task", choices=("control", "collision", "navigation"), help="task type, normally set in the experiment")
     p.add_argument("--epsilon", type=float, help="absolute objective gap for fixed-normal collision MPC")
-    p.add_argument("--list-experiments", action="store_true", help="show the named experiments and exit")
-    p.add_argument("--list-scenarios", action="store_true", help="show matching scenario IDs and sizes and exit")
+    listing = p.add_mutually_exclusive_group()
+    listing.add_argument("--list-experiments", action="store_true", help="show the named experiments and exit")
+    listing.add_argument("--list-scenarios", action="store_true", help="show matching scenario IDs and sizes and exit")
+    listing.add_argument("--list-methods", action="store_true", help="show available methods, the selection and its reference")
+    listing.add_argument("--list-egos", action="store_true", help="read the selected recordings and list participants and decision frames")
     p.add_argument("--suite", type=Path, help="override the scenario JSON")
     p.add_argument("--scenario", dest="scenarios", action="append", help="select scenario ID (repeatable)")
     p.add_argument("--source", dest="sources", action="append", help="select dataset source (repeatable)")
@@ -52,13 +55,14 @@ def parser():
     full = p.add_argument_group("full navigation recordings")
     full.add_argument("--corpus-dir", type=Path, help="directory for verified full-recording release packs")
     full.add_argument("--prepare", action="store_true", help="download and verify the selected full source packs")
-    full.add_argument("--count", action="store_true", help="count complete native replay decisions per method/repeat")
+    full.add_argument("--count", action="store_true", help="plan native decisions, replay calls and the closed-loop upper bound")
     full.add_argument("--audit", action="store_true", help="decode every selected recording and verify its timeline")
     full.add_argument("--originals", action="store_true", help="also fetch the verbatim annotations, calibrations and native YAML")
     full.add_argument("--ego", help="select one participant ID; the full experiment uses every participant")
     full.add_argument("--frame", type=int, help="select one native replay decision; the full experiment uses every interval")
     full.add_argument("--calibrations", type=Path, help="JSON of additional pixel-to-metre matrices keyed by view ID")
     full.add_argument("--resume", action="store_true", help="continue completed track blocks in the specified --out")
+    full.add_argument("--status", metavar="RESULTS_DIR", type=Path, help="read the status of an existing full-navigation run")
     return p
 
 
@@ -123,6 +127,27 @@ def default_experiment(options):
     return "collision-smoke"
 
 
+def print_methods(config):
+    methods, plugins = resolve_methods(config, all_methods=True)
+    defaults = default_method_names(config)
+    baseline = defaults[0]
+    selected = set(config.methods) | {baseline} if config.methods else set(defaults) | plugins.keys()
+    missing = selected - methods.keys()
+    if missing:
+        raise ValueError(f"Unknown or incompatible methods {sorted(missing)} for {config.task}. Available: {sorted(methods)}")
+    print(f"{'method':22} {'selection':15} implementation")
+    for name in sorted(methods):
+        role = "reference" if name == baseline else "selected" if name in selected else "available"
+        origin = "built-in"
+        if name in plugins:
+            info = plugins[name]
+            origin = f"{info['entry_file']} ({plugin_fingerprint(info)[:12]})"
+            if "load_error" in info:
+                role = "failed/selected" if name in selected else "failed"
+                origin += f"  {info['load_error']}"
+        print(f"{name:22} {role:15} {origin}")
+
+
 def print_results(rows, by_scenario):
     print("mode         method              complete   within bounds   speedup*   cost delta*   recovery steps")
     for mode, name in sorted({(r["mode"], r["method"]) for r in rows}):
@@ -144,6 +169,16 @@ def print_results(rows, by_scenario):
 def main(argv=None):
     p = parser()
     options = vars(p.parse_args(argv))
+    if "status" in options:
+        path = options.pop("status")
+        if any(options.get(key) for key in ("prepare", "count", "audit", "originals", "resume",
+                                            "list_experiments", "list_scenarios", "list_methods", "list_egos")):
+            p.error("--status reads a result directory. Use a separate command for a listing, plan or run.")
+        from .collision.full_report import show_status
+        try:
+            return show_status(path)
+        except (OSError, ValueError) as error:
+            p.error(str(error))
     if options.pop("list_experiments", False):
         invalid = False
         for path in sorted(EXPERIMENTS.glob("*.toml")):
@@ -155,10 +190,15 @@ def main(argv=None):
                 invalid = True
         return 2 if invalid else 0
     experiment_name = options.pop("experiment", None)
+    list_methods = options.pop("list_methods", False)
     list_scenarios = options.pop("list_scenarios", False)
     out = options.pop("out", None)
-    full_options = {k: options.pop(k) for k in ("corpus_dir","prepare","audit","count","originals","ego","frame","calibrations","resume")
-                    if k in options}
+    full_options = {
+        key: options.pop(key)
+        for key in ("corpus_dir", "prepare", "audit", "count", "originals", "list_egos",
+                    "ego", "frame", "calibrations", "resume")
+        if key in options
+    }
     recipe = None
     try:
         if experiment_name is None:
@@ -168,9 +208,15 @@ def main(argv=None):
             config, recipe, _ = read_experiment(experiment_name)
         config = replace(config, **options)
         config.validate()
+        if list_methods:
+            if any(full_options.get(key) for key in ("count", "audit", "prepare", "originals", "resume")):
+                raise ValueError("--list-methods lists implementations. Use a separate command to count, prepare or run.")
+            print_methods(config)
+            return 0
         if config.task == "navigation":
             from .collision.full_run import run as run_full_navigation
 
+            full_options["_argv"] = list(sys.argv[1:] if argv is None else argv)
             return run_full_navigation(config, recipe, out, list_scenarios, full_options, THREAD_VARS)
         if full_options:
             raise ValueError("full-recording options require --experiment navigation-full")
@@ -188,7 +234,7 @@ def main(argv=None):
         missing = [case.id for case in cases if case.replay_states is None]
         if config.mode != "closed-loop" and missing:
             raise ValueError(f"missing replay_states for {missing}; use --mode closed-loop or supply a recorded trace")
-        methods, plugins = controllers(config)
+        methods, plugins = resolve_methods(config)
     except (OSError, KeyError, ValueError, TypeError, ImportError, SyntaxError) as error:
         p.error(str(error))
 
@@ -256,6 +302,8 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    if os.name == "nt" and not sys.stdout.isatty():
-        sys.stdout.reconfigure(encoding="utf-8")
+    if os.name == "nt":
+        for stream in (sys.stdout, sys.stderr):
+            if not stream.isatty():
+                stream.reconfigure(encoding="utf-8")
     raise SystemExit(main())

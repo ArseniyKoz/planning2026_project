@@ -136,22 +136,24 @@ def _source_snapshot(entry, source):
 
 
 def _declared_hooks(source):
-    """Recognize unambiguous top-level definitions and reexports of either public hook."""
+    """Recognize module-level hook bindings when an import fails before exports are known."""
     hooks = set()
     try:
-        statements = ast.parse(source).body
+        pending = list(ast.parse(source).body)
     except (ValueError, SyntaxError):
         return hooks
-    for statement in statements:
-        for node in ast.walk(statement):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                hooks.add(node.name)
-            elif isinstance(node, (ast.Import, ast.ImportFrom)):
-                if any(alias.name == "*" for alias in node.names):
-                    return set()
-                hooks.update(alias.asname or alias.name for alias in node.names)
-            elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
-                hooks.add(node.id)
+    while pending:
+        node = pending.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            hooks.add(node.name)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            if any(alias.name == "*" for alias in node.names):
+                return set()
+            hooks.update(alias.asname or alias.name for alias in node.names)
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            hooks.add(node.id)
+        elif not isinstance(node, (ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            pending.extend(ast.iter_child_nodes(node))
     return hooks & {"create_controller", "solve_collision"}
 
 
@@ -159,11 +161,15 @@ class _MissingHook(ValueError):
     pass
 
 
+def _module_name(entry, fingerprint):
+    return "mpcbench_plugin_" + digest(str(entry) + fingerprint)
+
+
 def load_plugin(entry, source, fingerprint, hook="create_controller", *, snapshot=None):
     if _PackageImports not in sys.meta_path:
         sys.meta_path.insert(0, _PackageImports)
     sources, bare_imports, _ = snapshot if snapshot is not None else _source_snapshot(entry, source)
-    name = "mpcbench_plugin_" + digest(str(entry) + fingerprint)
+    name = _module_name(entry, fingerprint)
     loader = _CurrentSource(name, entry, sources, bare_imports)
     spec = importlib.util.spec_from_file_location(name, entry, loader=loader,
                                                   submodule_search_locations=[str(entry.parent)])
@@ -186,15 +192,26 @@ def _failed_factory(message):
     return create_controller
 
 
-def controllers(config, *, builtins=METHODS, baseline=BASELINE, defaults=None, hook="create_controller"):
-    paths = list(config.plugins)
-    if config.methods_dir is not None:
-        paths.extend(catalog_paths(config.methods_dir))
+def _entry_point(path):
+    if not path.exists() and path.resolve() == ROOT / "examples" / "every_other_step.py":
+        path = ROOT / "methods" / "every_other_step"
+    return (path / "__init__.py" if path.is_dir() else path).resolve()
+
+
+def plugin_fingerprint(info):
+    """Return the digest for the source snapshot used by the loader."""
+    return info.get("package_sha256") or info.get("source_tree_sha256") or info["sha256"]
+
+
+def controllers(config, *, builtins=METHODS, baseline=BASELINE, defaults=None, hook="create_controller",
+                all_methods=False):
+    explicit = dict.fromkeys(_entry_point(path) for path in config.plugins)
+    paths = catalog_paths(config.methods_dir) if config.methods_dir is not None else ()
+    catalog = dict.fromkeys(_entry_point(path) for path in paths)
+    # Keep normal catalogue order when --plugin also names a discovered entry.
+    ordered = [entry for entry in explicit if entry not in catalog] + list(catalog)
     entries = {}
-    for path in paths:
-        if not path.exists() and path.resolve() == ROOT / "examples" / "every_other_step.py":
-            path = ROOT / "methods" / "every_other_step"
-        entry = (path / "__init__.py" if path.is_dir() else path).resolve()
+    for entry in ordered:
         name = entry.parent.name if entry.name == "__init__.py" else entry.stem
         if name in builtins or name in entries:
             raise ValueError(f"duplicate method name: {name}")
@@ -203,28 +220,33 @@ def controllers(config, *, builtins=METHODS, baseline=BASELINE, defaults=None, h
         entries[name] = entry
 
     available = builtins.keys() | entries.keys()
-    selected = set(config.methods) | {baseline} if config.methods else set(defaults or builtins) | entries.keys()
+    if all_methods:
+        selected = available
+    elif config.methods:
+        selected = set(config.methods) | {baseline}
+    else:
+        selected = set(defaults or builtins) | entries.keys()
     if selected - available:
-        raise ValueError(f"unknown methods {sorted(selected - available)}; available: {sorted(available)}")
+        raise ValueError(f"unknown methods {sorted(selected - available)}; use --list-methods for this experiment")
     methods = {name: fn for name, fn in builtins.items() if name in selected}
     entries = {name: path for name, path in entries.items() if name in selected}
-    explicit = {p.resolve() for p in config.plugins}
     metadata = {}
     dependencies, missing_hooks = set(), {}
     for name, entry in entries.items():
         source = entry.read_bytes()
         package = entry.name == "__init__.py"
         info = {"entry_file": f"{name}/__init__.py" if package else entry.name, "sha256": hash_source_bytes(source)}
-        requested = name in config.methods or entry in explicit or entry.parent in explicit
+        requested = name in config.methods or entry in explicit
         snapshot = _source_snapshot(entry, source)
         sources, _, imports = snapshot
         dependencies.update(imports - {entry})
-        fingerprint = info["sha256"]
         if package or len(sources) > 1:
             hashes = sorted((p.relative_to(entry.parent).as_posix(), hash_source_bytes(data))
                             for p, data in sources.items())
-            fingerprint = digest("".join(f"{path}:{value}\n" for path, value in hashes))
-            info["package_sha256" if package else "source_tree_sha256"] = fingerprint
+            info["package_sha256" if package else "source_tree_sha256"] = digest(
+                "".join(f"{path}:{value}\n" for path, value in hashes)
+            )
+        fingerprint = plugin_fingerprint(info)
         try:
             factory = load_plugin(entry, source, fingerprint, hook, snapshot=snapshot)
         except (Exception, SystemExit) as exc:
@@ -232,7 +254,8 @@ def controllers(config, *, builtins=METHODS, baseline=BASELINE, defaults=None, h
                 continue
             if not requested and isinstance(exc, _MissingHook):
                 missing_hooks[name] = entry
-            info["load_error"] = f"plugin load: {type(exc).__name__}: {exc}"
+            reason = str(exc).replace(_module_name(entry, fingerprint), name)
+            info["load_error"] = f"plugin load: {type(exc).__name__}: {reason}"
             factory = _failed_factory(info["load_error"])
         if factory is None:
             if requested:
@@ -244,3 +267,30 @@ def controllers(config, *, builtins=METHODS, baseline=BASELINE, defaults=None, h
         if entry in dependencies:
             del methods[name], metadata[name]
     return methods, metadata
+
+
+def _track(config):
+    if config.task == "control":
+        return METHODS, tuple(METHODS), "create_controller"
+    from .collision.baselines import DEFAULTS as collision_defaults, METHODS as collision_methods
+    return collision_methods, collision_defaults, "solve_collision"
+
+
+def default_method_names(config):
+    """Built-in defaults for this track, with its reference method first."""
+    _, defaults, _ = _track(config)
+    return defaults
+
+
+def resolve_methods(config, *, all_methods=False):
+    """Load this run's methods, or every compatible candidate for --list-methods."""
+    builtins, defaults, hook = _track(config)
+    return controllers(config, builtins=builtins, baseline=defaults[0], defaults=defaults, hook=hook,
+                       all_methods=all_methods)
+
+
+def require_loadable(plugins):
+    """Reject known load failures before starting an expensive recording run."""
+    failures = [f"{name}: {info['load_error']}" for name, info in plugins.items() if "load_error" in info]
+    if failures:
+        raise ValueError("could not load methods:\n" + "\n".join(failures))

@@ -212,7 +212,15 @@ class BenchmarkTests(unittest.TestCase):
             actions = {s["method"]: s["action"] for s in steps if s["step"] == 0}
             for name, value in (("alpha", .1), ("beta", .2), ("gamma", .3)):
                 self.assertEqual(actions[name], [value])
-            duplicate = subprocess.run([*command, "--plugin", str(catalog / "alpha"), "--out", str(root / "bad")],
+            same = root / "explicit"
+            subprocess.run([*command, "--plugin", str(catalog / "beta"), "--out", str(same)],
+                           cwd=ROOT, capture_output=True, check=True, timeout=60)
+            same_manifest = json.loads((same / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(same_manifest["methods"], manifest["methods"])
+            self.assertEqual(same_manifest["plugins"], manifest["plugins"])
+            other_alpha = root / "alpha.py"
+            other_alpha.write_bytes((catalog / "gamma.py").read_bytes())
+            duplicate = subprocess.run([*command, "--plugin", str(other_alpha), "--out", str(root / "bad")],
                                        cwd=ROOT, text=True, capture_output=True, timeout=60)
             self.assertEqual(duplicate.returncode, 2)
             self.assertIn("duplicate method name: alpha", duplicate.stderr)
