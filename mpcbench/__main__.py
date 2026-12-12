@@ -1,134 +1,144 @@
-"""Local command-line entry point. Run from a clone using python -m mpcbench."""
+"""Local benchmark CLI."""
 
 import argparse
-import importlib.util
 import json
-import math
 import os
 import random
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
+from statistics import median
 
-# Configure numerical libraries before their first import in this CLI process.
 THREAD_VARS = ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "BLIS_NUM_THREADS",
                "VECLIB_MAXIMUM_THREADS", "NUMEXPR_NUM_THREADS")
 for key in THREAD_VARS:
-    os.environ[key] = "1"
+    os.environ[key] = "1"  # set before the numerical libraries are imported
 
-from .baselines import BASELINE, METHODS, SOLVER_SETTINGS
-from .report import ROOT, digest, git_output, machine, pair_with_baseline, source_hash, source_tree_hash
+from .baselines import BASELINE, RECOVERY_SETTINGS, SOLVER_SETTINGS
+from .experiments import EXPERIMENTS, ROOT, Experiment, read_experiment, suite_path
+from .plugins import catalog_paths, controllers
+from .report import digest, git_output, machine, pair_with_baseline, source_hash, source_tree_hash
 from .report import summaries, write_csv, write_json
 from .runner import BOUND_TOL, run_episode
 from .scenarios import read_suite
 
 
-def load_plugin(path):
-    path = path.resolve(strict=True)
-    name = "mpcbench_plugin_" + digest(str(path))
-    spec = importlib.util.spec_from_file_location(name, path)
-    if spec is None or spec.loader is None:
-        raise ValueError(f"expected a Python file: {path.name}")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    # Packages resolve their own relative imports. Keep sibling imports for
-    # existing standalone plugins that use the original file-based interface.
-    if spec.submodule_search_locations is None:
-        sys.path.append(str(path.parent))
-    spec.loader.exec_module(module)
-    factory = getattr(module, "create_controller", None)
-    if not callable(factory):
-        raise ValueError(f"{path.name} must export create_controller(model, rng)")
-    return factory
+def parser():
+    p = argparse.ArgumentParser(description="Compare MPC computation and control quality.",
+                                argument_default=argparse.SUPPRESS)
+    p.add_argument("--experiment", help="experiment name or path to a TOML file")
+    p.add_argument("--list-experiments", action="store_true", help="show the named experiments and exit")
+    p.add_argument("--list-scenarios", action="store_true", help="show matching scenario IDs and sizes and exit")
+    p.add_argument("--suite", type=Path, help="override the scenario JSON")
+    p.add_argument("--scenario", dest="scenarios", action="append", help="select scenario ID (repeatable)")
+    p.add_argument("--source", dest="sources", action="append", help="select dataset source (repeatable)")
+    p.add_argument("--mode", choices=("both", "replay", "closed-loop"))
+    p.add_argument("--plugin", dest="plugins", type=Path, action="append", help="controller file or package (repeatable)")
+    p.add_argument("--methods-dir", type=Path, help="discover controllers in this directory")
+    p.add_argument("--method", dest="methods", action="append", help="select method by name; mpc-warm is included")
+    p.add_argument("--repeat", type=int, help="timing repeats on the same inputs and algorithm seed")
+    p.add_argument("--seed", type=int, help="algorithm seed")
+    p.add_argument("--order-seed", type=int, help="seed for execution order (defaults to --seed)")
+    p.add_argument("--horizon", type=int, help="override the MPC prediction horizon")
+    p.add_argument("--deadline-ms", type=float, help="decision deadline in ms (default: plant time step)")
+    p.add_argument("--out", type=Path, help="new directory for the results")
+    return p
 
 
-def catalog_paths(directory):
-    if not directory.is_dir():
-        raise ValueError(f"method directory does not exist: {directory}")
-    paths = sorted(path for path in directory.iterdir()
-                   if not path.name.startswith((".", "_")) and (path.is_dir() or path.suffix == ".py"))
-    if not paths:
-        raise ValueError(f"no methods in {directory}; add a .py file or a package with __init__.py")
-    return paths
+def select_cases(config):
+    suite, cases = read_suite(config.suite)
+    origins = {raw["id"]: raw["origin"] for raw in suite["scenarios"] if "origin" in raw and suite["version"] == 2}
+    if config.sources:
+        available = {origin["source"] for origin in origins.values()}
+        if set(config.sources) - available:
+            raise ValueError(f"unknown source; available in this suite: {sorted(available)}")
+        cases = [s for s in cases if origins.get(s.id, {}).get("source") in config.sources]
+    if config.scenarios:
+        unknown = set(config.scenarios) - {s.id for s in cases}
+        if unknown:
+            raise ValueError(f"unknown scenario IDs: {sorted(unknown)}; use --list-scenarios")
+        cases = [s for s in cases if s.id in config.scenarios]
+    if config.horizon is not None:
+        cases = [replace(s, model=replace(s.model, horizon=config.horizon),
+                         replay_plan_costs=s.replay_plan_costs if s.model.horizon == config.horizon else None)
+                 for s in cases]
+    return suite, cases, origins
+
+
+def print_results(rows, by_scenario):
+    print("mode         method              complete   within bounds   speedup*   cost delta*   recovery steps")
+    for mode, name in sorted({(r["mode"], r["method"]) for r in rows}):
+        group = [r for r in rows if r["mode"] == mode and r["method"] == name]
+        scenarios = [s for s in by_scenario if s["mode"] == mode and s["method"] == name]
+        ratios = [s["median_paired_speedup"] for s in scenarios if s["median_paired_speedup"] is not None]
+        costs = [s["median_cost_delta_pct"] for s in scenarios if s["median_cost_delta_pct"] is not None]
+        speed = f"{median(ratios):.2f}x" if ratios else "-"
+        delta = f"{median(costs):+.3f}%" if costs else "-"
+        complete = sum(r["status"] == "complete" for r in group)
+        print(f"{mode:<12} {name:<18} {complete:>4}/{len(group):<4} {sum(r['within_limits'] for r in group):>9} "
+              f"{speed:>11} {delta:>13} {sum(r['recovery_steps'] for r in group):>15}")
+    print("* Median of scenario medians on completed, within-limit pairs against mpc-warm.")
+    failures = Counter(r["error"] for r in rows if r["error"])
+    for reason, count in failures.most_common(5):
+        print(f"Failed episodes: {count} | {reason}")
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(description="Compare MPC computation and control quality with a warm MPC baseline.")
-    p.add_argument("--suite", type=Path, default=ROOT / "suites" / "dev.json")
-    p.add_argument("--scenario", action="append", help="select scenario ID (repeatable)")
-    p.add_argument("--source", action="append", help="select a published source such as osqp-control or caesar (repeatable)")
-    p.add_argument("--mode", choices=("both", "replay", "closed-loop"), default="both")
-    p.add_argument("--plugin", type=Path, action="append", default=[], help="controller file or package (repeatable)")
-    p.add_argument("--methods-dir", type=Path, help="run every controller file and package in this directory")
-    p.add_argument("--repeat", type=int, default=3)
-    p.add_argument("--seed", type=int, default=42)
-    p.add_argument("--horizon", type=int, help="override the horizon for all methods")
-    p.add_argument("--deadline-ms", type=float, help="scoring deadline for act, default is the scenario time step")
-    p.add_argument("--out", type=Path, help="new directory for the results")
-    args = p.parse_args(argv)
-    if args.repeat < 1 or (args.horizon is not None and args.horizon < 1):
-        p.error("repeat and horizon must be positive")
-    if args.deadline_ms is not None and (not math.isfinite(args.deadline_ms) or args.deadline_ms <= 0):
-        p.error("deadline must be positive and finite")
-    modes = ["replay", "closed-loop"] if args.mode == "both" else [args.mode]
-    methods = METHODS.copy()
-    plugins = {}
+    p = parser()
+    options = vars(p.parse_args(argv))
+    if options.pop("list_experiments", False):
+        invalid = False
+        for path in sorted(EXPERIMENTS.glob("*.toml")):
+            try:
+                _, _, description = read_experiment(path)
+                print(f"{path.stem:12} {description}")
+            except (OSError, ValueError, TypeError) as error:
+                print(f"{path.name}: {error}", file=sys.stderr)
+                invalid = True
+        return 2 if invalid else 0
+    experiment_name = options.pop("experiment", None)
+    list_scenarios = options.pop("list_scenarios", False)
+    out = options.pop("out", None)
+    recipe = None
     try:
-        suite, cases = read_suite(args.suite)
-        paths = list(args.plugin)
-        if args.methods_dir is not None:
-            paths.extend(catalog_paths(args.methods_dir))
-        for path in paths:
-            entry = path / "__init__.py" if path.is_dir() else path
-            package = entry.name == "__init__.py"
-            name = entry.parent.resolve().name if package else entry.stem
-            if name in methods:
-                p.error(f"duplicate method name: {name}")
-            if package and not entry.is_file():
-                p.error(f"missing method entry point: {entry}")
-            methods[name] = load_plugin(entry)
-            info = {"entry_file": f"{name}/__init__.py" if package else entry.name, "sha256": source_hash(entry)}
-            if package:
-                info["package_sha256"] = source_tree_hash(entry.parent)
-            plugins[name] = info
-    except (OSError, KeyError, ValueError, TypeError, ImportError) as error:
+        config = Experiment()
+        if experiment_name is not None:
+            config, recipe, _ = read_experiment(experiment_name)
+        config = replace(config, **options)
+        config.validate()
+        suite, cases, origins = select_cases(config)
+        if list_scenarios:
+            for case in cases:
+                print(f"{case.id:<40} H={case.model.horizon:<3} steps={case.steps:<4} "
+                      f"states={len(case.model.q):<3} inputs={len(case.model.r)}")
+            return 0
+        methods, plugins = controllers(config)
+    except (OSError, KeyError, ValueError, TypeError, ImportError, SyntaxError) as error:
         p.error(str(error))
-    origins = {}
-    if suite["version"] == 2:
-        origins = {raw["id"]: raw["origin"] for raw in suite["scenarios"] if "origin" in raw}
-    if args.source:
-        available = {origin["source"] for origin in origins.values()}
-        if set(args.source) - available:
-            p.error(f"unknown source; available in this suite: {sorted(available)}")
-        cases = [s for s in cases if origins.get(s.id, {}).get("source") in args.source]
-    if args.scenario:
-        unknown = set(args.scenario) - {s.id for s in cases}
-        if unknown:
-            p.error(f"unknown scenario IDs: {sorted(unknown)}")
-        cases = [s for s in cases if s.id in args.scenario]
-    if args.horizon is not None:
-        # A frozen optimum belongs to the published horizon.
-        cases = [replace(s, model=replace(s.model, horizon=args.horizon),
-                         replay_plan_costs=s.replay_plan_costs if s.model.horizon == args.horizon else None)
-                 for s in cases]
+
+    modes = ["replay", "closed-loop"] if config.mode == "both" else [config.mode]
     stamp = datetime.now(timezone.utc)
-    out = args.out or ROOT / "results" / stamp.strftime("%Y%m%dT%H%M%S%fZ")
+    out = out or ROOT / "results" / stamp.strftime("%Y%m%dT%H%M%S%fZ")
     if out.exists():
         p.error(f"output directory already exists: {out}")
     tracked = git_output("status", "--porcelain")
+    order_seed = config.seed if config.order_seed is None else config.order_seed
     manifest = {
-        "format_version": 1, "state": "running", "started_utc": stamp.isoformat(),
-        "suite": args.suite.name, "suite_sha256": digest(json.dumps(suite, sort_keys=True, separators=(",", ":"))),
+        "format_version": 2, "state": "running", "started_utc": stamp.isoformat(),
+        "experiment": {"file": recipe.name, "sha256": source_hash(recipe)} if recipe else None,
+        "suite": suite_path(config.suite).name, "suite_sha256": digest(json.dumps(suite, sort_keys=True, separators=(",", ":"))),
         "scenarios": {s.id: {"horizon": s.model.horizon, "steps": s.steps, "dt": s.model.dt} for s in cases},
         "modes": modes, "reference_method": BASELINE, "methods": list(methods), "plugins": plugins,
         "source_sha256": source_tree_hash(), "lock_sha256": source_hash(ROOT / "uv.lock"),
         "git_revision": git_output("rev-parse", "HEAD"), "git_dirty": None if tracked is None else bool(tracked),
-        "machine": machine(), "thread_environment": dict.fromkeys(THREAD_VARS, "1"),
-        "baseline_solver": {"name": "OSQP", "algebra": "builtin", "settings": SOLVER_SETTINGS},
-        "repeat": args.repeat, "order_seed": args.seed, "deadline_ms_override": args.deadline_ms,
-        "bound_tolerance": BOUND_TOL,
+        "machine": machine(), "thread_environment": {key: os.environ.get(key) for key in THREAD_VARS},
+        "baseline_solver": {"name": "OSQP", "algebra": "builtin", "settings": SOLVER_SETTINGS,
+                            "recovery": {"name": "Clarabel", "settings": RECOVERY_SETTINGS,
+                                         "policy": "same QP after rejected solve; retained until end of episode"}},
+        "repeat": config.repeat, "algorithm_seed": config.seed, "order_seed": order_seed,
+        "deadline_ms_override": config.deadline_ms, "bound_tolerance": BOUND_TOL,
     }
     if "provenance" in suite:
         manifest["suite_provenance"] = suite["provenance"]
@@ -138,18 +148,18 @@ def main(argv=None):
     out.mkdir(parents=True, exist_ok=False)
     write_json(out / "manifest.json", manifest)
     episodes, latencies = [], defaultdict(list)
-    order_rng = random.Random(args.seed)
+    order_rng = random.Random(order_seed)
     with (out / "steps.jsonl").open("w", encoding="utf-8", newline="\n") as steps:
-        for repeat in range(1, args.repeat + 1):
+        for repeat in range(1, config.repeat + 1):
             blocks = [(s, mode) for s in cases for mode in modes]
             order_rng.shuffle(blocks)
             for case, mode in blocks:
                 names = list(methods)
                 order_rng.shuffle(names)
-                seed = int(digest(json.dumps([args.seed, case.id, repeat]))[:16], 16)
+                seed = int(digest(json.dumps([config.seed, case.id]))[:16], 16)
                 for name in names:
                     summary, actions = run_episode(case, name, methods[name], mode, seed,
-                                                   args.deadline_ms or case.model.dt * 1000)
+                                                   config.deadline_ms or case.model.dt * 1000)
                     summary.update(repeat=repeat, order=len(episodes) + 1, horizon=case.model.horizon)
                     if origins:
                         origin = origins.get(case.id, {})
@@ -162,15 +172,16 @@ def main(argv=None):
                     steps.flush()
     pair_with_baseline(episodes)
     write_csv(out / "episodes.csv", episodes)
-    write_csv(out / "summary.csv", summaries(episodes, latencies))
+    by_scenario = summaries(episodes, latencies)
+    write_csv(out / "summary.csv", by_scenario)
     manifest.update(state="complete", episodes=len(episodes))
     write_json(out / "manifest.json", manifest)
-    for name in methods:
-        group = [e for e in episodes if e["method"] == name]
-        print(f"{name:<22} {sum(e['status'] == 'complete' for e in group)}/{len(group)} episodes completed")
+    print_results(episodes, by_scenario)
     print(f"Results: {out.resolve()}")
     return int(any(e["status"] != "complete" for e in episodes))
 
 
 if __name__ == "__main__":
+    if os.name == "nt" and not sys.stdout.isatty():
+        sys.stdout.reconfigure(encoding="utf-8")
     raise SystemExit(main())

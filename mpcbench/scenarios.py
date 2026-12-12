@@ -7,12 +7,16 @@ from pathlib import Path
 import numpy as np
 
 from .api import Model
+from .experiments import suite_path
 
 
 def array(value, name, shape):
-    if np.iscomplexobj(value):
+    raw = np.asanyarray(value)
+    if np.ma.isMaskedArray(raw) and np.ma.getmaskarray(raw).any():
+        raise ValueError(f"{name}: masked components")
+    if np.iscomplexobj(raw) or (raw.dtype == object and any(np.iscomplexobj(x) for x in raw.flat)):
         raise ValueError(f"{name}: expected real values")
-    a = np.asarray(value, dtype=float)
+    a = np.asarray(raw, dtype=float)
     if a.shape != shape or not np.isfinite(a).all():
         raise ValueError(f"{name}: expected finite array of shape {shape}")
     return a
@@ -88,7 +92,7 @@ def parse_model(raw, horizon):
 
 
 def read_suite(path: Path):
-    doc = json.loads(path.read_text(encoding="utf-8"))
+    doc = json.loads(suite_path(path).read_text(encoding="utf-8"))
     if doc["version"] not in (1, 2):
         raise ValueError("unsupported suite version")
     scenarios = []

@@ -39,3 +39,4 @@ class Decision:
     solver_calls: int | None = None
     iterations: int | None = None
     status: str = "ok"
+    attempts: tuple[dict[str, object], ...] = ()  # optional per-solver diagnostics in execution order

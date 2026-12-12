@@ -1,6 +1,8 @@
 """Time controller code and evaluate the returned actions in a common plant."""
 
 import copy
+import json
+from dataclasses import replace
 from numbers import Integral
 from time import perf_counter_ns, process_time_ns
 
@@ -8,52 +10,18 @@ import numpy as np
 
 from .api import Decision, Observation
 from .scenarios import array
-
-
-BOUND_TOL = 1e-5  # absolute in each coordinate's native units
+from .trajectory import BOUND_TOL, bounds, plan_quality, squared
 
 
 def timed_call(fn, *args):
-    wall, cpu = perf_counter_ns(), process_time_ns()
+    cpu = process_time_ns()
+    wall = perf_counter_ns()
     value, error = None, None
     try:
         value = fn(*args)
-    except Exception as exc:
+    except (Exception, SystemExit) as exc:
         error = f"{type(exc).__name__}: {exc}"
     return value, (perf_counter_ns() - wall) / 1e6, (process_time_ns() - cpu) / 1e6, error
-
-
-def bounds(value, lower, upper):
-    excess = np.maximum(0, np.maximum(lower - value, value - upper))
-    width = upper - lower
-    if not np.isfinite(width).all():
-        finite_end = np.where(np.isfinite(lower), lower, np.where(np.isfinite(upper), upper, 0))
-        width = np.where(np.isfinite(width), width, np.maximum(1.0, np.abs(finite_end)))
-    return bool(np.any(excess > BOUND_TOL)), float(np.max(excess / width))
-
-
-def squared(value, weights):
-    if weights.ndim == 2:
-        return float(value @ weights @ value)
-    return float(weights @ np.square(value))
-
-
-def plan_quality(m, obs, decision):
-    plan = array(decision.plan, "plan", (m.horizon, len(m.r)))
-    if not np.allclose(plan[0], decision.action, atol=1e-9, rtol=0):
-        raise ValueError("the first planned input differs from action")
-    x, cost = obs.state, 0.0
-    states = [x]
-    for k, u in enumerate(plan):
-        cost += squared(x - obs.reference[k], m.q) + squared(u, m.r)
-        x = m.A @ x + m.B @ u
-        states.append(x)
-    violated = (bounds(plan, m.u_min, m.u_max)[0] or
-                bounds(np.asarray(states)[m.bounded_state_nodes], m.x_min, m.x_max)[0])
-    cost += squared(x - obs.reference[-1], m.q_terminal)
-    if not np.isfinite(cost):
-        raise ValueError("nonfinite plan cost")
-    return cost, not violated
 
 
 def counter(value):
@@ -64,14 +32,30 @@ def counter(value):
     return int(value)
 
 
+def prepare(factory, model, rng):
+    controller = factory(model, rng)
+    if not callable(getattr(controller, "act", None)):
+        raise ValueError("controller must define act(observation)")
+    counts = {k: counter(getattr(controller, "setup_" + k, None)) for k in ("solver_calls", "iterations")}
+    return controller, counts
+
+
+def ready_decision(controller, obs, model):
+    raw = controller.act(obs)
+    d = raw if isinstance(raw, Decision) else Decision(raw)
+    # A deferred/device array is ready only when its host values are available.
+    action = array(d.action, "action", (len(model.r),)) if d.action is not None else None
+    plan = array(d.plan, "plan", (model.horizon, len(model.r))) if d.plan is not None else None
+    return replace(d, action=action, plan=plan)
+
+
 def run_episode(scenario, method, factory, mode, seed, deadline_ms):
     if mode not in {"replay", "closed-loop"}:
         raise ValueError(f"unknown mode {mode}")
     m = scenario.model
     # Each controller gets private arrays and RNG. It cannot change the judge's inputs.
-    controller, setup_ms, setup_cpu, error = timed_call(factory, copy.deepcopy(m), np.random.default_rng(seed))
-    if error is None and not callable(getattr(controller, "act", None)):
-        error = "controller must define act(observation)"
+    prepared, setup_ms, setup_cpu, error = timed_call(prepare, factory, copy.deepcopy(m), np.random.default_rng(seed))
+    controller, setup_counts = prepared if prepared is not None else (None, {})
     state = scenario.initial.copy()
     records, errors_squared = [], []
     cost = 0.0
@@ -82,7 +66,7 @@ def run_episode(scenario, method, factory, mode, seed, deadline_ms):
             state = scenario.replay_states[k]
         ref = scenario.preview(k)
         obs = Observation(k, state.copy(), ref.copy())
-        raw, wall_ms, cpu_ms, error = timed_call(controller.act, obs)
+        decision, wall_ms, cpu_ms, error = timed_call(ready_decision, controller, obs, m)
         record = {"step": k, "state": state.tolist(), "reference": ref[0].tolist(),
                   "wall_ms": wall_ms, "cpu_ms": cpu_ms, "solver_calls": None, "iterations": None,
                   "valid_action": False, "violation": False, "max_excess_fraction": None}
@@ -90,13 +74,17 @@ def run_episode(scenario, method, factory, mode, seed, deadline_ms):
         if error is not None:
             record["error"] = error
             break
-        decision = raw if isinstance(raw, Decision) else Decision(raw)
         try:
             record.update(solver_calls=counter(decision.solver_calls), iterations=counter(decision.iterations),
                           method_status=str(decision.status))
+            if decision.attempts:
+                if not all(isinstance(a, dict) and isinstance(a.get("backend"), str) for a in decision.attempts):
+                    raise ValueError("invalid solver attempt diagnostics")
+                json.dumps(decision.attempts, allow_nan=False)
+                record["attempts"] = list(decision.attempts)
             if decision.action is None:
                 raise ValueError(f"controller returned no action ({decision.status})")
-            action = array(decision.action, "action", (len(m.r),))
+            action = decision.action
             with np.errstate(over="raise", invalid="raise"):
                 if decision.plan is not None:
                     # Plugins may mutate their copy of the observation. Score on the original.
@@ -124,19 +112,23 @@ def run_episode(scenario, method, factory, mode, seed, deadline_ms):
                               stage_cost=stage, violation=x_bad or u_bad, state_violation=x_bad,
                               input_violation=u_bad, max_excess_fraction=max(x_excess, u_excess))
                 state, cost = next_state, new_cost
-        except (TypeError, ValueError, ArithmeticError) as exc:
+        except (Exception, SystemExit) as exc:
             error = f"{type(exc).__name__}: {exc}"
             record["error"] = error
 
     completed = error is None and len(records) == scenario.steps
     valid = [s for s in records if s["valid_action"]]
     plans = [s for s in valid if "plan_cost" in s]
+    reference_errors = [abs(s["plan_cost_minus_reference"]) / max(1., abs(s["replay_reference_plan_cost"]))
+                        for s in plans if s.get("plan_cost_minus_reference") is not None]
     total_ms = setup_ms + sum(s["wall_ms"] for s in records)
     summary = {
         "scenario": scenario.id, "method": method, "mode": mode, "seed": seed,
         "status": "complete" if completed else "failed", "error": error, "steps_expected": scenario.steps,
         "steps_completed": len(valid), "setup_ms": setup_ms, "total_controller_ms": total_ms,
-        "controller_cpu_ms": setup_cpu + sum(s["cpu_ms"] for s in records),
+        "controller_cpu_ms": (setup_cpu + sum(s["cpu_ms"] for s in records)) or None,
+        "failed_step": records[-1]["step"] if error and records else None,
+        "recovery_steps": sum(any(a.get("recovery") for a in s.get("attempts", ())) for s in records),
         "deadline_ms": deadline_ms,
         "deadline_misses": scenario.steps - sum(s["wall_ms"] <= deadline_ms for s in valid),
         "violating_steps": sum(s["violation"] for s in valid),
@@ -146,8 +138,13 @@ def run_episode(scenario, method, factory, mode, seed, deadline_ms):
         "tracking_rmse": np.sqrt(np.mean(errors_squared, axis=0)).tolist() if completed else None,
         "plans": len(plans), "admissible_plans": sum(s["plan_within_limits"] for s in plans),
         "mean_plan_cost": float(np.mean([s["plan_cost"] for s in plans])) if plans else None,
+        "reference_comparisons": len(reference_errors),
+        "max_scaled_reference_error": max(reference_errors, default=None),
     }
     for name in ("solver_calls", "iterations"):
         counts = [s[name] for s in records]
         summary[name] = sum(counts) if counts and all(v is not None for v in counts) else None
+        setup_count = setup_counts.get(name)
+        summary["setup_" + name] = setup_count
+        summary["total_" + name] = setup_count + summary[name] if setup_count is not None and summary[name] is not None else None
     return summary, records

@@ -11,6 +11,7 @@ import numpy as np
 
 from mpcbench.api import Decision, Observation
 from mpcbench.baselines import LinearMPC
+from mpcbench.experiments import DATA
 from mpcbench.report import ROOT
 from mpcbench.runner import bounds, plan_quality, run_episode
 from mpcbench.scenarios import Scenario, parse_model, read_suite
@@ -18,7 +19,7 @@ from mpcbench.scenarios import Scenario, parse_model, read_suite
 
 class ExternalSuiteTests(unittest.TestCase):
     def test_published_parameter_anchors(self):
-        _, cases = read_suite(ROOT / "suites" / "external-dev.json")
+        _, cases = read_suite(DATA / "external-dev.json")
         by_id = {s.id: s for s in cases}
         # Directly from Benchmark_ballOnPlate.m, variant 3.
         plate = by_id["caesar-ballOnPlate-v3"]
@@ -36,7 +37,7 @@ class ExternalSuiteTests(unittest.TestCase):
         names, seeds, families = set(), {}, {}
         for split, expected in (("dev", {"osqp-control": 10, "caesar": 6}),
                                 ("heldout", {"osqp-control": 40, "caesar": 14})):
-            doc, cases = read_suite(ROOT / "suites" / f"external-{split}.json")
+            doc, cases = read_suite(DATA / f"external-{split}.json")
             origins = [raw["origin"] for raw in doc["scenarios"]]
             self.assertEqual(Counter(o["source"] for o in origins), expected)
             self.assertEqual(doc["provenance"]["split"], split)
@@ -64,7 +65,7 @@ class ExternalSuiteTests(unittest.TestCase):
                     "osqp-control-n10-s00", "osqp-control-n34-s09"}
         seen = set()
         for split in ("dev", "heldout"):
-            doc, cases = read_suite(ROOT / "suites" / f"external-{split}.json")
+            doc, cases = read_suite(DATA / f"external-{split}.json")
             for raw, case in zip(doc["scenarios"], cases, strict=True):
                 if case.id in selected:
                     with self.subTest(case=case.id):

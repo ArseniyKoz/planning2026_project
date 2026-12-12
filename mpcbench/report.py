@@ -11,18 +11,19 @@ from pathlib import Path
 import numpy as np
 
 from .baselines import BASELINE
-
-
-ROOT = Path(__file__).resolve().parents[1]
+from .experiments import ROOT
 
 
 def digest(text):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def hash_source_bytes(content):
+    return hashlib.sha256(content.replace(b"\r\n", b"\n").replace(b"\r", b"\n")).hexdigest()
+
+
 def source_hash(path):
-    content = path.read_bytes().replace(b"\r\n", b"\n").replace(b"\r", b"\n")
-    return hashlib.sha256(content).hexdigest()
+    return hash_source_bytes(path.read_bytes())
 
 
 def source_tree_hash(directory=None):
@@ -46,7 +47,7 @@ def machine():
         cpu = next((line.partition(":")[2].strip() for line in lines if line.startswith("model name")), cpu)
     return {"os": platform.platform(), "arch": platform.machine(), "cpu": cpu,
             "logical_cpus": os.cpu_count(), "python": platform.python_version(),
-            "packages": {name: version(name) for name in ("numpy", "scipy", "osqp")}}
+            "packages": {name: version(name) for name in ("numpy", "scipy", "osqp", "clarabel")}}
 
 
 def write_json(path, data):
@@ -73,13 +74,16 @@ def pair_with_baseline(episodes):
                    solve_reduction_pct=None, pair_within_limits=None, replay_plan_cost_delta_pct=None)
         if row["status"] != "complete" or ref["status"] != "complete":
             continue
-        row["paired_speedup"] = ref["total_controller_ms"] / row["total_controller_ms"]
+        row["pair_within_limits"] = row["within_limits"] and ref["within_limits"]
+        if row["pair_within_limits"] and row["total_controller_ms"] > 0:
+            row["paired_speedup"] = ref["total_controller_ms"] / row["total_controller_ms"]
         row["cost_delta"] = row["cost"] - ref["cost"]
         if ref["cost"] != 0:
             row["cost_delta_pct"] = 100 * row["cost_delta"] / abs(ref["cost"])
-        if ref["solver_calls"] and row["solver_calls"] is not None:
-            row["solve_reduction_pct"] = 100 * (1 - row["solver_calls"] / ref["solver_calls"])
-        row["pair_within_limits"] = row["within_limits"] and ref["within_limits"]
+        ref_calls = ref.get("total_solver_calls", ref["solver_calls"])
+        calls = row.get("total_solver_calls", row["solver_calls"])
+        if ref_calls and calls is not None:
+            row["solve_reduction_pct"] = 100 * (1 - calls / ref_calls)
         if (row["mode"] == "replay" and row["admissible_plans"] == ref["admissible_plans"] == row["steps_expected"]
                 and ref["mean_plan_cost"]):
             row["replay_plan_cost_delta_pct"] = 100 * (row["mean_plan_cost"] / ref["mean_plan_cost"] - 1)
@@ -101,10 +105,17 @@ def summaries(episodes, latencies):
                     pairs_within_limits=sum(r["pair_within_limits"] is True for r in group),
                     deadline_misses=sum(r["deadline_misses"] for r in group),
                     steps_expected=sum(r["steps_expected"] for r in group),
-                    violating_steps=sum(r["violating_steps"] for r in group))
+                    violating_steps=sum(r["violating_steps"] for r in group),
+                    recovery_steps=sum(r.get("recovery_steps", 0) for r in group))
+        item["reference_comparisons"] = sum(r.get("reference_comparisons", 0) for r in group)
+        item["max_scaled_reference_error"] = max((r["max_scaled_reference_error"] for r in group
+                                                  if r.get("max_scaled_reference_error") is not None), default=None)
+        complete_rows = [r for r in group if r["status"] == "complete"]
+        qualified_rows = [r for r in complete_rows if r["pair_within_limits"]]
         for field in ("paired_speedup", "cost_delta_pct", "solve_reduction_pct", "replay_plan_cost_delta_pct",
                       "total_controller_ms", "controller_cpu_ms"):
-            values = [r[field] for r in group if r[field] is not None]
+            eligible = qualified_rows if field in ("cost_delta_pct", "solve_reduction_pct") else complete_rows
+            values = [r[field] for r in eligible if r[field] is not None]
             item["median_" + field] = float(np.median(values)) if values else None
         for quantile in (50, 95):
             times = latencies.get(key, [])

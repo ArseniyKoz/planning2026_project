@@ -12,12 +12,10 @@
 ## Запуск
 
 ```sh
-uv run --locked python -m mpcbench --methods-dir methods --suite suites/external-heldout.json
+uv run --locked python -m mpcbench --experiment heldout
 ```
 
-Для первого испытания добавьте `--repeat 1`. Ключ `--source caesar` или `--source osqp-control` выбирает один источник, `--scenario caesar-robotArm-v1` — конкретный вариант. Оба бейзлайна используют общие настройки OSQP. Трудные задачи включены в отчёт наравне с остальными. Если решатель исчерпал лимит итераций и эпизод завершился досрочно, CLI сохранит отчёт и вернёт код 1. Время ускорения доступно только для завершённых пар.
-
-**Проверка комплекта.** На Windows с OSQP 1.1.3, обоими бейзлайнами и примером `every_other_step` из 288 эпизодов dev завершились 288, из 972 эпизодов heldout — 882. Все 720 отложенных эпизодов OSQP Control завершились. В CAESAR лимит в 10 000 итераций был достигнут на springMass v1, doubleInvertedPendulum v3 и tripleInvertedPendulum v1–v3. Варианты robotArm v1–v2 завершились с выходами за численный допуск ограничений. Столбцы `complete` и `within_limits` позволяют отдельно посчитать эти исходы. Это результаты проверки конкретной конфигурации решателя.
+Для первого испытания добавьте `--repeat 1`. Ключ `--source caesar` или `--source osqp-control` выбирает один источник, `--scenario caesar-robotArm-v1` — конкретный вариант. Поля `complete` и `within_limits` в отчёте различают завершение и соблюдение реальных ограничений. Диагностика решателей доступна в `steps.jsonl`. [Численная политика и правила сравнения](../README.md)
 
 ## Какие задачи вошли
 
@@ -45,7 +43,7 @@ uv run --locked python -m mpcbench --methods-dir methods --suite suites/external
 
 ## Происхождение и пересборка
 
-Данные OSQP распространяются с [Apache License 2.0](licenses/OSQP-Apache-2.0.txt). Источник CAESAR разработан в ABB Corporate Research, авторы — Joachim Ferreau, Helfried Peyrl, Dimitris Kouzoupis и Andrea Zanelli. Производные определения CAESAR в [адаптере](../tools/caesar_cases.py) и соответствующие данные распространяются с [Eclipse Public License 1.0](licenses/CAESAR-EPL-1.0.txt).
+Данные OSQP распространяются по Apache License 2.0. Источник CAESAR разработан в ABB Corporate Research, авторы — Joachim Ferreau, Helfried Peyrl, Dimitris Kouzoupis и Andrea Zanelli. Производные определения CAESAR и соответствующие данные распространяются по Eclipse Public License 1.0. [Адаптер](rebuild/caesar_cases.py) · [Apache License 2.0](licenses/OSQP-Apache-2.0.txt) · [EPL 1.0](licenses/CAESAR-EPL-1.0.txt)
 
 Для пересборки из корня проекта нужны два исходных checkout и дополнительные зависимости только для расчёта эталонов.
 
@@ -54,7 +52,7 @@ git clone https://github.com/osqp/osqp_benchmarks.git ../osqp_benchmarks
 git -C ../osqp_benchmarks checkout --detach 5c79e870c4bd697383f66f5dff26aea29dc1ebfa
 git clone https://github.com/ferreau/mpcBenchmarking.git ../mpcBenchmarking
 git -C ../mpcBenchmarking checkout --detach 5c1e104973a6e19cfc8384665a7eb69f52ee74f7
-uv run --locked --with cvxpy==1.7.5 --with clarabel==0.11.1 python tools/build_external_suites.py --osqp-source ../osqp_benchmarks --caesar-source ../mpcBenchmarking --out results/regenerated-suites
+uv run --locked --with cvxpy==1.7.5 --with clarabel==0.11.1 python experiments/data/rebuild/build_external_suites.py --osqp-source ../osqp_benchmarks --caesar-source ../mpcBenchmarking --out results/regenerated-suites
 ```
 
 Генератор проверяет ревизии и использованные исходные файлы. Версии численных библиотек записаны в `provenance.build_packages`. Для командного сравнения используйте сохранённый набор с одинаковым `suite_sha256`, поскольку при пересчёте на другой сборке BLAS возможны различия округления.
