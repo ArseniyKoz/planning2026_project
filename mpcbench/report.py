@@ -21,12 +21,14 @@ def digest(text):
 
 
 def source_hash(path):
-    return digest(path.read_text(encoding="utf-8"))
+    content = path.read_bytes().replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    return hashlib.sha256(content).hexdigest()
 
 
-def source_tree_hash():
-    files = sorted((ROOT / "mpcbench").glob("*.py"))
-    return digest("".join(p.name + ":" + source_hash(p) + "\n" for p in files))
+def source_tree_hash(directory=None):
+    directory = ROOT / "mpcbench" if directory is None else directory
+    files = sorted(directory.rglob("*.py"), key=lambda p: p.relative_to(directory).as_posix())
+    return digest("".join(p.relative_to(directory).as_posix() + ":" + source_hash(p) + "\n" for p in files))
 
 
 def git_output(*args):

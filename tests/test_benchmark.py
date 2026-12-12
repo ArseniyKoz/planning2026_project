@@ -8,6 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
+from mpcbench.__main__ import catalog_paths
 from mpcbench.api import Decision, Observation
 from mpcbench.baselines import LinearMPC
 from mpcbench.report import ROOT, pair_with_baseline
@@ -170,6 +171,50 @@ class BenchmarkTests(unittest.TestCase):
             self.assertEqual(rows["broken"]["status"], "failed")
             self.assertIn("bad setup", rows["broken"]["error"])
             self.assertEqual(rows["broken"]["paired_speedup"], "")
+
+    def test_empty_catalog_cannot_silently_run_just_the_baselines(self):
+        with tempfile.TemporaryDirectory() as folder:
+            catalog = Path(folder) / "methods"
+            with self.assertRaisesRegex(ValueError, "does not exist"):
+                catalog_paths(catalog)
+            catalog.mkdir()
+            (catalog / "README.md").touch()
+            (catalog / "__init__.py").touch()
+            with self.assertRaisesRegex(ValueError, "no methods"):
+                catalog_paths(catalog)
+
+    def test_catalog_loads_each_teams_private_solver(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            catalog = root / "methods"
+            for name, value in (("alpha", .1), ("beta", .2)):
+                package = catalog / name
+                package.mkdir(parents=True)
+                (package / "__init__.py").write_text("from .solver import create_controller\n", encoding="utf-8")
+                (package / "solver.py").write_text(
+                    "# coding: cp1251\n# Управление\n"
+                    f"class Controller:\n    def act(self, obs):\n        return [{value}]\n"
+                    "def create_controller(model, rng):\n    return Controller()\n", encoding="cp1251")
+            (catalog / "gamma.py").write_text(
+                "class Controller:\n    def act(self, obs):\n        return [.3]\n"
+                "def create_controller(model, rng):\n    return Controller()\n", encoding="utf-8")
+            command = [sys.executable, "-m", "mpcbench", "--scenario", "thermal-load", "--mode", "replay",
+                       "--repeat", "1", "--methods-dir", str(catalog)]
+            out = root / "run"
+            subprocess.run([*command, "--out", str(out)], cwd=ROOT, capture_output=True, check=True, timeout=60)
+            manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["methods"], ["mpc-warm", "mpc-cold", "alpha", "beta", "gamma"])
+            alpha, beta = (manifest["plugins"][name] for name in ("alpha", "beta"))
+            self.assertEqual(alpha["sha256"], beta["sha256"])
+            self.assertNotEqual(alpha["package_sha256"], beta["package_sha256"])
+            steps = (json.loads(line) for line in (out / "steps.jsonl").read_text(encoding="utf-8").splitlines())
+            actions = {s["method"]: s["action"] for s in steps if s["step"] == 0}
+            for name, value in (("alpha", .1), ("beta", .2), ("gamma", .3)):
+                self.assertEqual(actions[name], [value])
+            duplicate = subprocess.run([*command, "--plugin", str(catalog / "alpha"), "--out", str(root / "bad")],
+                                       cwd=ROOT, text=True, capture_output=True, timeout=60)
+            self.assertEqual(duplicate.returncode, 2)
+            self.assertIn("duplicate method name: alpha", duplicate.stderr)
 
 
 if __name__ == "__main__":

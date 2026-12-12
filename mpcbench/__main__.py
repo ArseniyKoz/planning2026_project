@@ -33,7 +33,10 @@ def load_plugin(path):
         raise ValueError(f"expected a Python file: {path.name}")
     module = importlib.util.module_from_spec(spec)
     sys.modules[name] = module
-    sys.path.append(str(path.parent))
+    # Packages resolve their own relative imports. Keep sibling imports for
+    # existing standalone plugins that use the original file-based interface.
+    if spec.submodule_search_locations is None:
+        sys.path.append(str(path.parent))
     spec.loader.exec_module(module)
     factory = getattr(module, "create_controller", None)
     if not callable(factory):
@@ -41,12 +44,23 @@ def load_plugin(path):
     return factory
 
 
+def catalog_paths(directory):
+    if not directory.is_dir():
+        raise ValueError(f"method directory does not exist: {directory}")
+    paths = sorted(path for path in directory.iterdir()
+                   if not path.name.startswith((".", "_")) and (path.is_dir() or path.suffix == ".py"))
+    if not paths:
+        raise ValueError(f"no methods in {directory}; add a .py file or a package with __init__.py")
+    return paths
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description="Compare MPC computation and control quality with a warm MPC baseline.")
     p.add_argument("--suite", type=Path, default=ROOT / "suites" / "dev.json")
     p.add_argument("--scenario", action="append", help="select scenario ID (repeatable)")
     p.add_argument("--mode", choices=("both", "replay", "closed-loop"), default="both")
-    p.add_argument("--plugin", type=Path, action="append", default=[], help="controller plugin (repeatable)")
+    p.add_argument("--plugin", type=Path, action="append", default=[], help="controller file or package (repeatable)")
+    p.add_argument("--methods-dir", type=Path, help="run every controller file and package in this directory")
     p.add_argument("--repeat", type=int, default=3)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--horizon", type=int, help="override the horizon for all methods")
@@ -62,11 +76,22 @@ def main(argv=None):
     plugins = {}
     try:
         suite, cases = read_suite(args.suite)
-        for path in args.plugin:
-            if path.stem in methods:
-                p.error(f"duplicate method name: {path.stem}")
-            methods[path.stem] = load_plugin(path)
-            plugins[path.stem] = {"entry_file": path.name, "sha256": source_hash(path)}
+        paths = list(args.plugin)
+        if args.methods_dir is not None:
+            paths.extend(catalog_paths(args.methods_dir))
+        for path in paths:
+            entry = path / "__init__.py" if path.is_dir() else path
+            package = entry.name == "__init__.py"
+            name = entry.parent.resolve().name if package else entry.stem
+            if name in methods:
+                p.error(f"duplicate method name: {name}")
+            if package and not entry.is_file():
+                p.error(f"missing method entry point: {entry}")
+            methods[name] = load_plugin(entry)
+            info = {"entry_file": f"{name}/__init__.py" if package else entry.name, "sha256": source_hash(entry)}
+            if package:
+                info["package_sha256"] = source_tree_hash(entry.parent)
+            plugins[name] = info
     except (OSError, KeyError, ValueError, TypeError, ImportError) as error:
         p.error(str(error))
     if args.scenario:
