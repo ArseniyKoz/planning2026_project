@@ -28,6 +28,13 @@ def number(value, name, *, positive=False):
 
 
 @dataclass(frozen=True)
+class Tolerances:
+    clearance: Fraction = Fraction("1e-7")  # metres
+    speed: Fraction = Fraction("1e-7")      # m/s, per coordinate
+    accel: Fraction = Fraction("1e-7")      # m/s², per coordinate
+
+
+@dataclass(frozen=True)
 class Obstacle:
     radius: float
     centers: np.ndarray
@@ -49,6 +56,9 @@ class Case:
     robot_radius: float
     margin: float
     obstacles: tuple[Obstacle, ...]
+    tolerances: Tolerances = Tolerances()
+    epsilon: Fraction | None = None
+    deadline_ms: float | None = None
 
     @property
     def horizon(self):
@@ -130,7 +140,13 @@ def nominal_encounters(case):
                 exposure="persistent" if longest >= 2 else "isolated" if pairs else "clear")
 
 
-def read_scene(raw):
+def validate_origin(origin):
+    if not isinstance(origin, dict) or not all(isinstance(origin.get(k), str) and origin[k]
+                                                for k in ("group", "family", "source", "interaction")):
+        raise ValueError("each scene needs source, family, group and interaction labels")
+
+
+def read_scene(raw, *, first_window_only=False):
     h, count, radii = raw["horizon"], len(raw["updates"]), raw["radii"]
     if type(h) is not int or h < 1 or count < 1:
         raise ValueError("expected a positive horizon and at least one decision window")
@@ -141,11 +157,10 @@ def read_scene(raw):
         raise ValueError("unexpected source tracks for an empty obstacle set")
     truth = vector_data(raw["truth"], (len(radii), total + 1, 2), "truth") if radii else np.empty((0, total+1, 2))
     origin = raw["origin"]
-    if not isinstance(origin, dict) or not all(isinstance(origin.get(k), str) and origin[k]
-                                                for k in ("group", "family", "source", "interaction")):
-        raise ValueError("each scene needs source, family, group and interaction labels")
+    validate_origin(origin)
     windows = []
-    for k, update in enumerate(raw["updates"]):
+    updates = raw["updates"][:1] if first_window_only else raw["updates"]
+    for k, update in enumerate(updates):
         obstacles = [dict(radius=r, centers=c, normals=n) for r, c, n in
                      zip(radii, update["centers"], update["normals"], strict=True)]
         case = read_case(dict(raw, reference=refs[k:k+h], accel_reference=accel_ref[k:k+h], obstacles=obstacles))
@@ -158,14 +173,30 @@ def read_scene(raw):
     return Scene(raw["id"], dict(origin, **nominal_encounters(windows[0])), raw["forecast"], tuple(windows), truth)
 
 
-def read_suite(path: Path):
+def read_suite(path: Path, *, sources=(), families=(), encounters=(), scenarios=(), first_window_only=False):
     opener = gzip.open if path.suffix == ".gz" else open
     with opener(path, "rt", encoding="utf-8") as f:
         data = json.load(f)
-    if data.get("task") != "collision" or data["version"] != 1:
+    if not isinstance(data, dict) or data.get("task") != "collision" or data["version"] != 1:
         raise ValueError("expected a version-1 collision suite")
-    scenes = [read_scene(item) for item in data["scenes"]]
-    if (not scenes or len({s.id for s in scenes}) != len(scenes)
-            or len({s.origin["group"] for s in scenes}) != len(scenes)):
+    items = data["scenes"]
+    for item in items:
+        if not isinstance(item["id"], str) or not item["id"].strip():
+            raise ValueError("each case needs a nonempty id")
+        validate_origin(item["origin"])
+    if (not items or len({item["id"] for item in items}) != len(items)
+            or len({item["origin"]["group"] for item in items}) != len(items)):
         raise ValueError("expected one uniquely named scene per source group")
-    return data, scenes
+    for key, selected in (("source", sources), ("family", families), ("interaction", encounters)):
+        if selected:
+            available = {item["origin"][key] for item in items}
+            if set(selected) - available:
+                raise ValueError(f"unknown collision {key}; available: {sorted(available)}")
+            items = [item for item in items if item["origin"][key] in selected]
+    if scenarios:
+        selected = set(scenarios)
+        missing = selected - {item["id"] for item in items}
+        if missing:
+            raise ValueError(f"unknown collision scenes {sorted(missing)}; use --list-scenarios")
+        items = [item for item in items if item["id"] in selected]
+    return data, [read_scene(item, first_window_only=first_window_only) for item in items]

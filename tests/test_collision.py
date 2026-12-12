@@ -1,4 +1,5 @@
 import csv
+import io
 import json
 import subprocess
 import sys
@@ -7,6 +8,7 @@ import unittest
 from collections import Counter
 from fractions import Fraction
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
@@ -121,7 +123,6 @@ class CollisionTests(unittest.TestCase):
             np.testing.assert_allclose(scene.truth[0, 0], xy, rtol=0, atol=6e-9)
 
     def test_revised_forecast_is_judged_against_actual_motion(self):
-        import io
         scene = read_scene(dict(id="crosses", horizon=1, dt=.5, p0=[0, 0], v0=[0, 0], reference=[[0, 0]],
                                 robot_radius=.2, radii=[.2], margin=0, max_accel=2, max_speed=2,
                                 position_weight=1, accel_weight=1, forecast="updated-velocity",
@@ -135,6 +136,85 @@ class CollisionTests(unittest.TestCase):
         self.assertEqual(rows[0]["outcome"], "certified_gap")
         self.assertEqual(ep["outcome"], "physical_collision")
         self.assertAlmostEqual(ep["actual_physical_min_m"], -.4)
+
+    def test_deadline_uses_published_actions_and_preserves_plugin_errors(self):
+        scene = read_scene(dict(id="deadline", horizon=1, dt=1., p0=[0, 0], v0=[0, 0], reference=[[0, 0]],
+                                robot_radius=.1, radii=[], margin=0, max_accel=1, max_speed=1, truth=[],
+                                position_weight=1, accel_weight=1, forecast="recorded",
+                                origin=dict(group="deadline", source="test", family="test", interaction="clear"),
+                                updates=[dict(centers=[], normals=[])]))
+        exact = scene.windows[0].rational()
+        for submit, failure_ms, expected in ((True, 101, "complete"), (True, 5, "complete"),
+                                             (False, 101, "no_certified_action_at_deadline"),
+                                             (False, 5, "method_error")):
+            now = 0
+
+            def failing_plugin(case, emit, rng):
+                nonlocal now
+                now = 1_000_000
+                if submit:
+                    emit([[0., 0.]])
+                now = failure_ms * 1_000_000
+                raise RuntimeError("participant failed")
+
+            with self.subTest(submit=submit, failure_ms=failure_ms), patch(
+                "mpcbench.collision.trial.perf_counter_ns", side_effect=lambda: now
+            ):
+                rows, ep = evaluate_scene(scene, "closed-loop", "participant", failing_plugin, self.tol,
+                                          Fraction(".001"), 100, 1, 0, exact, io.StringIO())
+                self.assertEqual(ep["outcome"], expected)
+                self.assertEqual(ep["executed_moves"], int(submit))
+                self.assertEqual(ep["method_errors"], 1)
+                self.assertEqual(rows[0]["error_ms"], failure_ms)
+                self.assertEqual(rows[0]["miss_feasible_deadline"], not submit)
+
+        for submit_again in (False, True):
+            now = 0
+
+            def malformed_plugin(case, emit, rng):
+                nonlocal now
+                now = 5_000_000
+                emit([0.])
+                now = 110_000_000
+                if submit_again:
+                    emit([0.])
+
+            with self.subTest(submit_again=submit_again), patch(
+                "mpcbench.collision.trial.perf_counter_ns", side_effect=lambda: now
+            ):
+                rows, ep = evaluate_scene(scene, "closed-loop", "participant", malformed_plugin, self.tol,
+                                          Fraction(".001"), 100, 1, 0, exact, io.StringIO())
+                self.assertEqual(rows[0]["error_ms"], 110)
+                self.assertEqual(ep["outcome"], "no_certified_action_at_deadline")
+
+    def test_reused_plugin_buffer_cannot_change_a_checked_action(self):
+        case = self.golden
+        buffer = np.array([[4., 0.]])
+
+        def verify_while_participant_reuses_buffer(exact, controls, tol):
+            assessment = assess(exact, controls, tol)
+            buffer[:] = 0.
+            return assessment
+
+        def participant(case, emit, rng):
+            emit(buffer)
+
+        with patch("mpcbench.collision.trial.assess", side_effect=verify_while_participant_reuses_buffer):
+            row, events, action = trial(case, case.rational(), participant, self.tol, Fraction(".001"), 10000, 0)
+        self.assertEqual(row["outcome"], "certified_gap")
+        self.assertEqual(events[0]["controls"], [[4., 0.]])
+        np.testing.assert_array_equal(action, [4., 0.])
+
+    def test_participant_receives_current_accuracy_and_deadline(self):
+        tol = Tolerances(Fraction(1, 200), Fraction(1, 1000), Fraction(1, 128))
+        received = []
+
+        def participant(case, emit, rng):
+            received.append((case.tolerances, case.epsilon, case.deadline_ms))
+
+        trial(self.golden, self.golden.rational(), participant, tol, Fraction(1, 16), 17.5, 0)
+        self.assertEqual(received, [(tol, Fraction(1, 16), 17.5)])
+        self.assertIsNone(self.golden.epsilon)
 
     def test_actual_reference_and_infeasibility_witness(self):
         _, hold = suite("heldout")

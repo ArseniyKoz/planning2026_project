@@ -1,85 +1,182 @@
 """Discover controller entries before loading them, so selection is unambiguous."""
 
 import ast
+import builtins
 import importlib.util
 import sys
 from importlib.machinery import PathFinder, SourceFileLoader
+from pathlib import Path
 
 from .baselines import BASELINE, METHODS
 from .experiments import ROOT
-from .report import digest, hash_source_bytes, source_tree_hash
+from .report import digest, hash_source_bytes
 
 
 class _CurrentSource(SourceFileLoader):
+    def __init__(self, fullname, path, sources, bare_imports):
+        super().__init__(fullname, str(path))
+        self.sources = sources
+        self.bare_imports = bare_imports
+
     def get_code(self, fullname):
-        return self.source_to_code(self.get_data(self.path), self.path)
+        return self.source_to_code(self.sources[Path(self.path)], self.path)
+
+    def exec_module(self, module):
+        if self.bare_imports:
+            module.__dict__["__builtins__"] = dict(vars(builtins), __import__=self.import_sibling)
+        super().exec_module(module)
+
+    def import_sibling(self, name, globals=None, locals=None, fromlist=(), level=0):
+        top = name.partition(".")[0]
+        if level or top not in self.bare_imports:
+            return builtins.__import__(name, globals, locals, fromlist, level)
+        namespace = self.name.partition(".")[0]
+        result = builtins.__import__(namespace + "." + name, globals, locals, fromlist, 0)
+        return result if fromlist else sys.modules[namespace + "." + top]
 
 
 class _PackageImports:
-    """Relative imports of a submitted method must use the source fingerprinted for the run."""
+    """Resolve Python modules from the same source snapshot as the method entry."""
     @staticmethod
     def find_spec(fullname, path, target=None):
         if path is None or not fullname.startswith("mpcbench_plugin_"):
             return None
+        root, _, child = fullname.partition(".")
+        loader = getattr(sys.modules.get(root), "__loader__", None)
+        if not isinstance(loader, _CurrentSource):
+            return None
+        stem = Path(loader.path).parent.joinpath(*child.split("."))
+        for file in (stem / "__init__.py", stem.with_suffix(".py")):
+            if file in loader.sources:
+                child_loader = _CurrentSource(fullname, file, loader.sources, loader.bare_imports)
+                return importlib.util.spec_from_file_location(fullname, file, loader=child_loader)
         spec = PathFinder.find_spec(fullname, path, target)
         if spec is not None and isinstance(spec.loader, SourceFileLoader):
-            spec.loader = _CurrentSource(fullname, spec.origin)
-        return spec
+            raise ModuleNotFoundError(f"{fullname} is outside the plugin source snapshot")
+        return spec  # allow extension modules and namespace packages
 
 
 def catalog_paths(directory):
     if not directory.is_dir():
         raise ValueError(f"method directory does not exist: {directory}")
     paths = sorted(p for p in directory.iterdir() if not p.name.startswith((".", "_"))
-                   and (p.is_dir() or p.suffix == ".py"))
+                   and ((p / "__init__.py").is_file() or (p.suffix == ".py" and p.is_file())))
     if not paths:
         raise ValueError(f"no methods in {directory}; add a .py file or a package with __init__.py")
     return paths
 
 
-def _local_module(directory, name):
-    return (directory / (name + ".py")).is_file() or (directory / name / "__init__.py").is_file()
+def _python_siblings(directory):
+    for path in directory.iterdir():
+        if path.is_file() and path.suffix == ".py":
+            yield path
+        elif (path / "__init__.py").is_file():
+            yield from path.rglob("*.py")
 
 
-def _legacy_import_roots(files):
-    """Keep unambiguous bare sibling imports of old standalone file plugins working."""
-    roots = {f.parent for f in files}
-    needed = set()
-    for file in files:
-        try:
-            tree = ast.parse(file.read_bytes(), filename=str(file))
-        except (ValueError, SyntaxError):
-            continue  # the loader will record the error against this specific method
-        for node in ast.walk(tree):
-            names = []
-            if isinstance(node, ast.Import):
-                names = [a.name for a in node.names]
-            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-                names = [node.module]
-            for name in names:
-                top = name.split(".")[0]
-                if _local_module(file.parent, top):
-                    if any(d != file.parent and _local_module(d, top) for d in roots):
-                        raise ValueError(f"ambiguous sibling import {top!r} in {file}; use 'from .{top} import ...'")
-                    needed.add(file.parent)
-    return sorted(needed)
+def _python_imports(file, source, root):
+    try:
+        tree = ast.parse(source, filename=str(file))
+    except (ValueError, SyntaxError):
+        return  # compile reports errors when the module is actually used
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names, level = [a.name for a in node.names], 0
+        elif isinstance(node, ast.ImportFrom):
+            names = [node.module] if node.module else [a.name for a in node.names]
+            level = node.level
+        else:
+            continue
+        base = root
+        if level:
+            if level > len(file.relative_to(root).parts):
+                continue
+            base = file.parents[level - 1]
+        for name in names:
+            yield base, name.partition(".")[0], level == 0
 
 
-def load_plugin(entry, source, fingerprint, hook="create_controller"):
+def _source_snapshot(entry, source):
+    """Capture package sources or follow the local imports of a standalone file."""
+    root = entry.parent
+    sources = {entry: source}
+    if entry.name == "__init__.py":
+        sources.update((p, p.read_bytes()) for p in root.rglob("*.py") if p != entry)
+        return sources, set(), set()
+    bare, dependencies = set(), set()
+    pending = [entry]
+    while pending:
+        file = pending.pop()
+        for base, top, absolute in _python_imports(file, sources[file], root):
+            package, module = base / top, base / (top + ".py")
+            dynamic = absolute and top == "importlib"
+            if dynamic:
+                # Dynamic relative imports can name any importable sibling at call time.
+                files = _python_siblings(root)
+            elif absolute and (top == "mpcbench" or top in sys.stdlib_module_names):
+                continue
+            elif module.is_file() and not (package / "__init__.py").is_file():
+                files = (module,)
+            elif package.is_dir():
+                files = package.rglob("*.py")
+            else:
+                continue
+            if absolute and not dynamic:
+                installed = PathFinder.find_spec(top)
+                if installed and installed.origin and Path(installed.origin).resolve() not in (module, package / "__init__.py"):
+                    continue
+                bare.add(top)
+            for dependency in files:
+                if not dynamic:
+                    dependencies.add(dependency)
+                if dependency not in sources:
+                    sources[dependency] = dependency.read_bytes()
+                    pending.append(dependency)
+    return sources, bare, dependencies
+
+
+def _declared_hooks(source):
+    """Recognize unambiguous top-level definitions and reexports of either public hook."""
+    hooks = set()
+    try:
+        statements = ast.parse(source).body
+    except (ValueError, SyntaxError):
+        return hooks
+    for statement in statements:
+        for node in ast.walk(statement):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                hooks.add(node.name)
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                if any(alias.name == "*" for alias in node.names):
+                    return set()
+                hooks.update(alias.asname or alias.name for alias in node.names)
+            elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+                hooks.add(node.id)
+    return hooks & {"create_controller", "solve_collision"}
+
+
+class _MissingHook(ValueError):
+    pass
+
+
+def load_plugin(entry, source, fingerprint, hook="create_controller", *, snapshot=None):
     if _PackageImports not in sys.meta_path:
         sys.meta_path.insert(0, _PackageImports)
+    sources, bare_imports, _ = snapshot if snapshot is not None else _source_snapshot(entry, source)
     name = "mpcbench_plugin_" + digest(str(entry) + fingerprint)
-    spec = importlib.util.spec_from_file_location(name, entry, submodule_search_locations=[str(entry.parent)])
+    loader = _CurrentSource(name, entry, sources, bare_imports)
+    spec = importlib.util.spec_from_file_location(name, entry, loader=loader,
+                                                  submodule_search_locations=[str(entry.parent)])
     if spec is None or spec.loader is None:
         raise ValueError(f"expected a Python plugin: {entry}")
     module = importlib.util.module_from_spec(spec)
     sys.modules[name] = module
-    exec(compile(source, str(entry), "exec"), module.__dict__)
+    loader.exec_module(module)
     factory = getattr(module, hook, None)
     if not callable(factory):
         if any(callable(getattr(module, key, None)) for key in ("create_controller", "solve_collision") if key != hook):
             return None  # a valid method for the other experiment type
-        raise ValueError(f"{entry.name} must export {hook}")
+        raise _MissingHook(f"{entry.name} must export {hook}")
     return factory
 
 
@@ -111,26 +208,39 @@ def controllers(config, *, builtins=METHODS, baseline=BASELINE, defaults=None, h
         raise ValueError(f"unknown methods {sorted(selected - available)}; available: {sorted(available)}")
     methods = {name: fn for name, fn in builtins.items() if name in selected}
     entries = {name: path for name, path in entries.items() if name in selected}
-    for root in _legacy_import_roots([p for p in entries.values() if p.name != "__init__.py"]):
-        if str(root) not in sys.path:
-            sys.path.append(str(root))
+    explicit = {p.resolve() for p in config.plugins}
     metadata = {}
+    dependencies, missing_hooks = set(), {}
     for name, entry in entries.items():
         source = entry.read_bytes()
         package = entry.name == "__init__.py"
         info = {"entry_file": f"{name}/__init__.py" if package else entry.name, "sha256": hash_source_bytes(source)}
-        if package:
-            info["package_sha256"] = source_tree_hash(entry.parent)
+        requested = name in config.methods or entry in explicit or entry.parent in explicit
+        snapshot = _source_snapshot(entry, source)
+        sources, _, imports = snapshot
+        dependencies.update(imports - {entry})
+        fingerprint = info["sha256"]
+        if package or len(sources) > 1:
+            hashes = sorted((p.relative_to(entry.parent).as_posix(), hash_source_bytes(data))
+                            for p, data in sources.items())
+            fingerprint = digest("".join(f"{path}:{value}\n" for path, value in hashes))
+            info["package_sha256" if package else "source_tree_sha256"] = fingerprint
         try:
-            factory = load_plugin(entry, source, info.get("package_sha256", info["sha256"]), hook)
+            factory = load_plugin(entry, source, fingerprint, hook, snapshot=snapshot)
         except (Exception, SystemExit) as exc:
+            if not requested and _declared_hooks(source) == {"create_controller", "solve_collision"} - {hook}:
+                continue
+            if not requested and isinstance(exc, _MissingHook):
+                missing_hooks[name] = entry
             info["load_error"] = f"plugin load: {type(exc).__name__}: {exc}"
             factory = _failed_factory(info["load_error"])
         if factory is None:
-            explicit = {p.resolve() for p in config.plugins}
-            if name in config.methods or entry in explicit or entry.parent in explicit:
+            if requested:
                 raise ValueError(f"{name} belongs to another task; this experiment needs {hook}")
             continue
         methods[name] = factory
         metadata[name] = info
+    for name, entry in missing_hooks.items():
+        if entry in dependencies:
+            del methods[name], metadata[name]
     return methods, metadata

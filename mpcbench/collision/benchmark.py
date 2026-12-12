@@ -51,6 +51,7 @@ def evaluate_scene(scene, mode, method, solve, tol, epsilon, budget, repeat, see
         row, events, action = trial(case, rational, solve, tol, epsilon, budget or case.dt*1000, seed + k)
         row.update(scenario=scene.id, group=scene.origin["group"], source=scene.origin["source"],
                    family=scene.origin["family"], interaction=scene.origin["interaction"], forecast=scene.forecast,
+                   design_cell=scene.origin.get("design_cell"),
                    exposure=scene.origin["exposure"], nominal_near_pairs=scene.origin["near_pairs"],
                    method=method, mode=mode, repeat=repeat, step=k, seed=seed+k,
                    horizon=case.horizon, dt=case.dt, obstacles=len(case.obstacles), margin_m=case.margin,
@@ -59,8 +60,10 @@ def evaluate_scene(scene, mode, method, solve, tol, epsilon, budget, repeat, see
                   "p0": position.tolist(), "v0": velocity.tolist(), "events": events}
         records.append(row)
         if mode == "closed-loop":
-            if row["error"] or action is None:
-                outcome = "method_error" if row["error"] else "no_certified_action_at_deadline"
+            if action is None:
+                # The offline deadline sees only submissions and failures already observed.
+                failed_by_deadline = row["error_ms"] is not None and row["error_ms"] <= row["deadline_ms"]
+                outcome = "method_error" if failed_by_deadline else "no_certified_action_at_deadline"
             else:
                 position, velocity, gap = advance(scene, k, case, action)
                 dp, da = position - case.reference[0], action - case.accel_reference[0]
@@ -78,10 +81,12 @@ def evaluate_scene(scene, mode, method, solve, tol, epsilon, budget, repeat, see
             break
     episode = dict(scenario=scene.id, group=scene.origin["group"], source=scene.origin["source"],
                    family=scene.origin["family"], method=method, repeat=repeat, forecast=scene.forecast,
+                   design_cell=scene.origin.get("design_cell"),
                    outcome=outcome, planned_moves=len(windows), executed_moves=moves,
                    actual_physical_min_m=min(actual_gaps, default=None),
                    realized_cost=realized_cost if outcome == "complete" else None,
-                   local_solves=len(records), total_ms=sum(r["total_ms"] for r in records))
+                   local_solves=len(records), method_errors=sum(r["error"] is not None for r in records),
+                   total_ms=sum(r["total_ms"] for r in records))
     return records, episode
 
 
@@ -89,24 +94,18 @@ def run(config, recipe, out, listing, thread_vars):
     if config.horizon is not None:
         raise ValueError("collision horizons and normals are frozen in the scene; select matching scene IDs")
     path = suite_path(config.suite)
-    doc, scenes = read_suite(path)
-    for key, selected in (("source", config.sources), ("family", config.families), ("interaction", config.encounters)):
-        if selected:
-            available = {s.origin[key] for s in scenes}
-            if set(selected) - available:
-                raise ValueError(f"unknown collision {key}; available: {sorted(available)}")
-            scenes = [s for s in scenes if s.origin[key] in selected]
-    if config.scenarios:
-        missing = set(config.scenarios) - {s.id for s in scenes}
-        if missing:
-            raise ValueError(f"unknown collision scenes {sorted(missing)}; use --list-scenarios")
-        scenes = [s for s in scenes if s.id in config.scenarios]
+    doc, scenes = read_suite(path, sources=config.sources, families=config.families,
+                             encounters=config.encounters, scenarios=config.scenarios,
+                             first_window_only=listing or config.mode == "replay")
     if listing:
         for scene in scenes:
             c = scene.windows[0]
             print(f"{scene.id:<45} H={c.horizon:<2} dt={c.dt:.2f} discs={len(c.obstacles)} "
                   f"{scene.origin['interaction']} {scene.origin['exposure']} {scene.forecast}")
         return 0
+    suite_hash = digest(json.dumps(doc, sort_keys=True, separators=(",", ":")))
+    split, revisions = doc["split"], doc["sources"]
+    del doc
     methods, plugins = controllers(config, builtins=METHODS, baseline="full-soc", defaults=DEFAULTS, hook="solve_collision")
     now = datetime.now(timezone.utc)
     out = out or ROOT / "results" / now.strftime("%Y%m%dT%H%M%S%fZ")
@@ -116,10 +115,10 @@ def run(config, recipe, out, listing, thread_vars):
     order_seed = config.seed if config.order_seed is None else config.order_seed
     modes = ["replay", "closed-loop"] if config.mode == "both" else [config.mode]
     tracked = git_output("status", "--porcelain")
-    manifest = dict(format_version=1, task="collision", state="running", started_utc=now.isoformat(),
+    manifest = dict(format_version=2, task="collision", state="running", started_utc=now.isoformat(),
                     experiment={"file": recipe.name, "sha256": source_hash(recipe)} if recipe else None,
-                    suite=path.name, suite_sha256=digest(json.dumps(doc, sort_keys=True, separators=(",", ":"))),
-                    split=doc["split"], source_revisions=doc["sources"], source_sha256=source_tree_hash(),
+                    suite=path.name, suite_sha256=suite_hash,
+                    split=split, source_revisions=revisions, source_sha256=source_tree_hash(),
                     lock_sha256=source_hash(ROOT / "uv.lock"), git_revision=git_output("rev-parse", "HEAD"),
                     git_dirty=None if tracked is None else bool(tracked), machine=machine(),
                     thread_environment={k: os.environ.get(k) for k in thread_vars}, solver_settings=SOLVER_SETTINGS,

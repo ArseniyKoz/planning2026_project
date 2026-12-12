@@ -16,9 +16,9 @@ THREAD_VARS = ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "BL
 for key in THREAD_VARS:
     os.environ[key] = "1"  # set before the numerical libraries are imported
 
-from .baselines import BASELINE, RECOVERY_SETTINGS, SOLVER_SETTINGS
+from .baselines import BASELINE, METHODS, RECOVERY_SETTINGS, SOLVER_SETTINGS
 from .experiments import EXPERIMENTS, ROOT, Experiment, read_experiment, suite_path
-from .plugins import catalog_paths, controllers
+from .plugins import controllers
 from .report import digest, git_output, machine, pair_with_baseline, source_hash, source_tree_hash
 from .report import summaries, write_csv, write_json
 from .runner import BOUND_TOL, run_episode
@@ -76,6 +76,37 @@ def select_cases(config):
     return suite, cases, origins
 
 
+def default_experiment(options):
+    task = options.get("task")
+    if task == "control":
+        return None
+    if task == "collision" or {"encounters", "epsilon"} & options.keys():
+        return "collision-smoke"
+    if "suite" in options:
+        path = suite_path(options["suite"])
+        if path.suffix == ".gz":  # gzip suites are supported by the collision track
+            return "collision-smoke"
+        with path.open(encoding="utf-8") as file:
+            suite = json.load(file)
+        if not isinstance(suite, dict):
+            raise ValueError("the suite must be a JSON object")
+        return "collision-smoke" if suite.get("task") == "collision" else None
+    if "horizon" in options or METHODS.keys() & set(options.get("methods", ())):
+        return None
+    if "methods" in options:
+        from .collision.baselines import METHODS as collision_methods
+        if collision_methods.keys() & set(options["methods"]):
+            return "collision-smoke"
+    if "scenarios" in options:
+        # Older commands select an ID from the built-in linear suite without naming an experiment.
+        with Experiment().suite.open(encoding="utf-8") as file:
+            linear_ids = {scene["id"] for scene in json.load(file)["scenarios"]}
+        return None if linear_ids.intersection(options["scenarios"]) else "collision-smoke"
+    if {"plugins", "methods_dir"} & options.keys():
+        return None  # legacy standalone linear controller invocations
+    return "collision-smoke"
+
+
 def print_results(rows, by_scenario):
     print("mode         method              complete   within bounds   speedup*   cost delta*   recovery steps")
     for mode, name in sorted({(r["mode"], r["method"]) for r in rows}):
@@ -97,8 +128,6 @@ def print_results(rows, by_scenario):
 def main(argv=None):
     p = parser()
     options = vars(p.parse_args(argv))
-    if not options:
-        options["experiment"] = "collision-smoke"
     if options.pop("list_experiments", False):
         invalid = False
         for path in sorted(EXPERIMENTS.glob("*.toml")):
@@ -114,6 +143,8 @@ def main(argv=None):
     out = options.pop("out", None)
     recipe = None
     try:
+        if experiment_name is None:
+            experiment_name = default_experiment(options)
         config = Experiment()
         if experiment_name is not None:
             config, recipe, _ = read_experiment(experiment_name)

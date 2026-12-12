@@ -5,6 +5,7 @@ requires the row's value to be nonnegative.
 """
 
 from contextvars import ContextVar
+from functools import cached_property
 
 import clarabel
 import numpy as np
@@ -24,27 +25,31 @@ class Model:
         u = np.eye(self.dim, self.dim + 1, dtype=dtype).reshape(n, 2, self.dim + 1)
         p = np.zeros((n + 1, 2, self.dim + 1), dtype=dtype)
         v = np.zeros_like(p)
-        p[0, :, -1], v[0, :, -1] = case.p0, case.v0
+        # Condense displacements from p0 so a large map origin cannot round
+        # away a small displacement before the reference or centre is subtracted.
+        v[0, :, -1] = case.v0
         h = case.dt
         for k in range(n):
             p[k + 1] = p[k] + h * v[k] + (h * h / 2) * u[k]
             v[k + 1] = v[k] + h * u[k]
         self.error = p[1:].reshape(self.dim, -1).copy()
-        self.error[:, -1] -= case.reference.ravel()
+        self.error[:, -1] -= (case.reference - case.p0).ravel()
         self.acceleration_bounds = self.box_rows(u, case.max_accel)
         self.speed_bounds = self.box_rows(v, case.max_speed)
 
         coefficients = []
         for obstacle in case.obstacles:
             radius = case.robot_radius + obstacle.radius + case.margin
+            centers = obstacle.centers - case.p0
             for k, normal in enumerate(obstacle.normals):
                 q0 = normal @ p[k]
-                q0[-1] -= normal @ obstacle.centers[k] + radius
+                q0[-1] = normal @ (p[k, :, -1] - centers[k]) - radius
                 q1 = h * (normal @ v[k])
                 q1[-1] -= normal @ (obstacle.centers[k + 1] - obstacle.centers[k])
                 q2 = (h * h / 2) * (normal @ u[k])
                 coefficients.append((q0, q1, q2))
         self.pairs = np.asarray(coefficients, dtype=dtype).reshape(-1, 3, self.dim + 1)
+        self._padded_objective = None
 
     def box_rows(self, series, limit):
         flat = series.reshape(-1, self.dim + 1)
@@ -80,11 +85,27 @@ class Model:
         linear = 2 * (c.position_weight * (e.T @ self.error[:, -1]) - c.accel_weight * c.accel_reference.ravel())
         return hessian, linear
 
+    @cached_property
+    def _solver_objective(self):
+        hessian, cost = self.objective_matrices()
+        return sparse.csc_matrix(np.triu(hessian)), cost
 
-def optimize(model, linear_rows, *, exact_pairs=(), verification=False):
-    """Solve with a small exact cone for every selected obstacle–interval pair."""
-    hessian, cost = model.objective_matrices()
-    exact_pairs = tuple(sorted(exact_pairs))
+    def solver_objective(self, aux):
+        hessian, cost = self._solver_objective
+        if not aux:
+            return hessian, cost
+        # Retain only the current cone count during interval promotion.
+        objective = self._padded_objective
+        if objective is None or len(objective[1]) != self.dim + aux:
+            padded = sparse.block_diag((hessian, sparse.csc_matrix((aux, aux))), format="csc")
+            objective = padded, np.pad(cost, (0, aux))
+            self._padded_objective = objective
+        return objective
+
+
+def optimize(model, linear_rows, *, exact_pairs=(), clearance_tol=0., verification=False):
+    """Solve with q(s) + clearance_tol >= 0 on each selected exact interval."""
+    exact_pairs = sorted(exact_pairs)
     aux = len(exact_pairs)
     work = SOLVE_COUNTS.get()
     if work is not None:
@@ -93,31 +114,37 @@ def optimize(model, linear_rows, *, exact_pairs=(), verification=False):
         else:
             work["common_socps" if aux else "common_qps"] += 1
             work["max_exact_pairs"] = max(work["max_exact_pairs"], aux)
-    linear_rows = np.asarray(linear_rows, dtype=float)
+    rows = np.asarray(linear_rows, dtype=float)
+    scalar_count = len(rows)
     if aux:
-        # Insert one auxiliary z per pair immediately before the constant.
-        linear_rows = np.hstack((linear_rows[:, :-1], np.zeros((len(linear_rows), aux)), linear_rows[:, -1:]))
-    scalar_rows = [linear_rows]
-    soc_blocks = []
-    for i, pair in enumerate(exact_pairs):
-        q0, q1, q2 = model.pairs[pair]
-        # b0, b1, b2 are the quadratic Bernstein coefficients.
-        bernstein = np.stack((q0, q0 + q1 / 2, q0 + q1 + q2))
-        b0, b1, b2 = np.hstack((bernstein[:, :-1], np.zeros((3, aux)), bernstein[:, -1:]))
-        z = np.zeros(model.dim + aux + 1)
-        z[model.dim + i] = 1
-        scalar_rows.extend((z, z + b1))
-        soc_blocks.append(np.stack((b0 + b2, 2 * z, b0 - b2)))
-
-    positive = np.vstack(scalar_rows)
-    rows = np.vstack([positive, *soc_blocks])
-    cones = [clarabel.NonnegativeConeT(len(positive)), *[clarabel.SecondOrderConeT(3) for _ in soc_blocks]]
-    objective = sparse.block_diag((hessian, sparse.csc_matrix((aux, aux))), format="csc")
+        nlinear = len(rows)
+        scalar_count += 2 * aux
+        controls = np.zeros((scalar_count + 3 * aux, model.dim + 1))
+        controls[:nlinear] = rows
+        b0, q1, q2 = model.pairs[exact_pairs].transpose(1, 0, 2)
+        if clearance_tol:
+            b0[:, -1] += clearance_tol
+        b1 = b0 + q1 / 2
+        b2 = b0 + q1 + q2
+        # Scalar rows: z >= 0, z + b1 >= 0. SOC: (b0 + b2, 2z, b0 - b2).
+        controls[nlinear + 1:scalar_count:2] = b1
+        controls[scalar_count::3] = b0 + b2
+        controls[scalar_count + 2::3] = b0 - b2
+        rows = controls
+        # Clarabel uses slack = b - A*x. Each z column has just three entries.
+        pair = np.arange(aux)
+        first = nlinear + 2 * pair
+        middle = scalar_count + 3 * pair + 1
+        indices = np.column_stack((first, first + 1, middle)).ravel()
+        indptr = np.arange(0, 3 * aux + 1, 3)
+        z_columns = sparse.csc_matrix((np.tile([-1., -1., -2.], aux), indices, indptr), shape=(len(rows), aux))
+        constraints = sparse.hstack((sparse.csc_matrix(-rows[:, :-1]), z_columns), format="csc")
+    else:
+        constraints = sparse.csc_matrix(-rows[:, :-1])
+    cones = [clarabel.NonnegativeConeT(scalar_count), *(clarabel.SecondOrderConeT(3) for _ in exact_pairs)]
+    objective, cost = model.solver_objective(aux)
     settings = clarabel.DefaultSettings()
     for key, value in SOLVER_SETTINGS.items():
         setattr(settings, key, value)
-    solver = clarabel.DefaultSolver(
-        sparse.triu(objective, format="csc"), np.pad(cost, (0, aux)),
-        sparse.csc_matrix(-rows[:, :-1]), rows[:, -1].copy(), cones, settings,
-    )
+    solver = clarabel.DefaultSolver(objective, cost, constraints, rows[:, -1].copy(), cones, settings)
     return solver.solve()
