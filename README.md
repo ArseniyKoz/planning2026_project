@@ -12,6 +12,16 @@ cd planning2026_project
 uv run --locked python -m mpcbench --experiment collision-smoke
 ```
 
+## Полный прогон
+
+Эта команда из корня репозитория выбирает весь корпус navground и ACME для итогового сравнения.
+
+```sh
+uv run --locked python -m mpcbench --experiment navigation-full --mode both --out results/full-run
+```
+
+`navigation-full` по умолчанию запускает `replay` на одинаковых входах. Флаг `--mode both` добавляет `closed-loop` с исполнением действий. Для пяти штатных методов это 191 421 875 вызовов в `replay` и до стольких же в `closed-loop`. Ключ `--count` показывает объём до расчёта. Для сравнения своего метода с `full-soc` на всём корпусе добавьте `--method my_mpc`. [Загрузка архивов корпуса](experiments/data/navigation-full.md)
+
 ## Участие
 
 Каждый метод размещается в своём пакете `methods/<имя>/`. Для примера `my_mpc` создайте файл `methods/my_mpc/__init__.py`. В функции `solve_collision` передайте свой план в `emit` как массив ускорений формы `(case.horizon, 2)` в м/с². [Пример реализации](methods/adaptive_intervals/__init__.py) · [Поля задачи](mpcbench/collision/problem.py)
@@ -22,7 +32,7 @@ def solve_collision(case, emit, rng):
     emit(controls)
 ```
 
-Проверьте метод на четырёх задачах `collision-smoke`, затем сравните с эталоном на 70 задачах `collision-dev` при дедлайне 100 мс. Флаг `--method` включает в прогон ваш метод и `full-soc`.
+Для pull request проверьте подключение на четырёх задачах `collision-smoke`, затем сравните метод с `full-soc` на 70 задачах `collision-dev` при дедлайне 100 мс.
 
 ```sh
 uv run --locked python -m mpcbench --experiment collision-smoke --method my_mpc
@@ -36,7 +46,7 @@ uv run --locked python -m mpcbench --experiment collision-dev --method my_mpc --
 
 ## Результаты
 
-Каталог отчёта задаёт `--out`. Для команды `collision-dev` выше это `results/my_mpc-dev/`.
+Сводка полного прогона из примера — `results/full-run/summary.csv`. Сводка локального сравнения для pull request — `results/my_mpc-dev/summary.csv`. Каталог задаёт `--out`.
 
 | Файл | Содержимое |
 |---|---|
