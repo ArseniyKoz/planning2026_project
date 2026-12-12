@@ -52,6 +52,8 @@ def ready_decision(controller, obs, model):
 def run_episode(scenario, method, factory, mode, seed, deadline_ms):
     if mode not in {"replay", "closed-loop"}:
         raise ValueError(f"unknown mode {mode}")
+    if mode == "replay" and scenario.replay_states is None:
+        raise ValueError(f"{scenario.id}: replay requires recorded states")
     m = scenario.model
     # Each controller gets private arrays and RNG. It cannot change the judge's inputs.
     prepared, setup_ms, setup_cpu, error = timed_call(prepare, factory, copy.deepcopy(m), np.random.default_rng(seed))

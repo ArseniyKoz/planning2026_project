@@ -72,6 +72,23 @@ class ExperimentTests(unittest.TestCase):
                 states = {x["method"]: x["status"] for x in csv.DictReader(f)}
             self.assertEqual(states, {"mpc-warm": "complete", "mpc-cold": "complete", "invalid": "failed"})
 
+    def test_documented_closed_loop_fixture_needs_no_invented_replay_trace(self):
+        manual = (ROOT / "experiments" / "README.md").read_text(encoding="utf-8")
+        dataset = manual.split("```json\n", 1)[1].split("\n```", 1)[0]
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "axis.json").write_text(dataset, encoding="utf-8")
+            spec = root / "axis.toml"
+            spec.write_text('suite="axis.json"\nmode="closed-loop"\nrepeat=1\n', encoding="utf-8")
+            result = cli("--experiment", spec, "--out", root / "ok")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            with (root / "ok" / "episodes.csv").open(newline="", encoding="utf-8") as f:
+                self.assertEqual([r["steps_completed"] for r in csv.DictReader(f)], ["20", "20"])
+            invalid = cli("--experiment", spec, "--mode", "replay", "--out", root / "bad")
+            self.assertEqual(invalid.returncode, 2)
+            self.assertIn("missing replay_states", invalid.stderr)
+            self.assertFalse((root / "bad").exists())
+
     def test_fast_edits_to_package_helpers_execute_the_fingerprinted_code(self):
         with tempfile.TemporaryDirectory() as folder:
             package = Path(folder) / "entry"

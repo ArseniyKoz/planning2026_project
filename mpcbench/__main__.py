@@ -112,8 +112,12 @@ def main(argv=None):
         if list_scenarios:
             for case in cases:
                 print(f"{case.id:<40} H={case.model.horizon:<3} steps={case.steps:<4} "
-                      f"states={len(case.model.q):<3} inputs={len(case.model.r)}")
+                      f"states={len(case.model.q):<3} inputs={len(case.model.r)} "
+                      f"replay={'available' if case.replay_states is not None else 'absent'}")
             return 0
+        missing = [case.id for case in cases if case.replay_states is None]
+        if config.mode != "closed-loop" and missing:
+            raise ValueError(f"missing replay_states for {missing}; use --mode closed-loop or supply a recorded trace")
         methods, plugins = controllers(config)
     except (OSError, KeyError, ValueError, TypeError, ImportError, SyntaxError) as error:
         p.error(str(error))

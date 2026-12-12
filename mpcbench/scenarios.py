@@ -29,7 +29,7 @@ class Scenario:
     initial: np.ndarray
     reference: np.ndarray
     disturbances: np.ndarray
-    replay_states: np.ndarray
+    replay_states: np.ndarray | None
     terminal_reference: np.ndarray | None = None
     replay_plan_costs: np.ndarray | None = None
 
@@ -91,6 +91,36 @@ def parse_model(raw, horizon):
     return model
 
 
+def _scenario(raw, model):
+    nx = len(model.q)
+    if "disturbances" in raw:
+        steps = len(raw["disturbances"])
+        if "steps" in raw and (type(raw["steps"]) is not int or raw["steps"] != steps):
+            raise ValueError(f"{raw['id']}: steps and disturbance length differ")
+        disturbances = array(raw["disturbances"], "disturbances", (steps, nx))
+    else:
+        steps = raw.get("steps")
+        if type(steps) is not int or steps < 1:
+            raise ValueError(f"{raw['id']}: specify positive steps or a disturbance trace")
+        disturbances = np.zeros((steps, nx))
+    if steps < 1 or not isinstance(raw["id"], str) or not raw["id"]:
+        raise ValueError("expected a named scenario with at least one transition")
+    if ("reference" in raw) == ("target" in raw):
+        raise ValueError(f"{raw['id']}: specify one of reference or constant target")
+    if "target" in raw:
+        reference = np.tile(array(raw["target"], "target", (nx,)), (steps + 1, 1))
+    else:
+        reference = array(raw["reference"], "reference", (steps + 1, nx))
+    if "replay_plan_costs" in raw and "replay_states" not in raw:
+        raise ValueError(f"{raw['id']}: replay costs require recorded replay_states")
+    return Scenario(
+        raw["id"], model, array(raw["initial"], "initial", (nx,)), reference, disturbances,
+        array(raw["replay_states"], "replay_states", (steps, nx)) if "replay_states" in raw else None,
+        array(raw["terminal_reference"], "terminal_reference", (nx,)) if "terminal_reference" in raw else None,
+        array(raw["replay_plan_costs"], "replay_plan_costs", (steps,)) if "replay_plan_costs" in raw else None,
+    )
+
+
 def read_suite(path: Path):
     doc = json.loads(suite_path(path).read_text(encoding="utf-8"))
     if doc["version"] not in (1, 2):
@@ -103,17 +133,7 @@ def read_suite(path: Path):
                                                         for k in ("source", "family")):
                 raise ValueError(f"{raw['id']}: origin needs source and family names")
         model = parse_model(doc["models"][raw["model"]], raw["horizon"])
-        t, nx = len(raw["disturbances"]), len(model.q)
-        if t < 1 or not isinstance(raw["id"], str) or not raw["id"]:
-            raise ValueError("expected a named scenario with at least one transition")
-        scenarios.append(Scenario(
-            raw["id"], model, array(raw["initial"], "initial", (nx,)),
-            array(raw["reference"], "reference", (t + 1, nx)),
-            array(raw["disturbances"], "disturbances", (t, nx)),
-            array(raw["replay_states"], "replay_states", (t, nx)),
-            array(raw["terminal_reference"], "terminal_reference", (nx,)) if "terminal_reference" in raw else None,
-            array(raw["replay_plan_costs"], "replay_plan_costs", (t,)) if "replay_plan_costs" in raw else None,
-        ))
+        scenarios.append(_scenario(raw, model))
     if not scenarios or len({s.id for s in scenarios}) != len(scenarios):
         raise ValueError("the suite needs scenarios with unique ids")
     return doc, scenarios
