@@ -17,6 +17,21 @@ from mpcbench.scenarios import Scenario, parse_model, read_suite
 
 
 class ExternalSuiteTests(unittest.TestCase):
+    def test_published_parameter_anchors(self):
+        _, cases = read_suite(ROOT / "suites" / "external-dev.json")
+        by_id = {s.id: s for s in cases}
+        # Directly from Benchmark_ballOnPlate.m, variant 3.
+        plate = by_id["caesar-ballOnPlate-v3"]
+        np.testing.assert_array_equal(plate.model.B, [[-.0004], [-.0701]])
+        np.testing.assert_array_equal(plate.model.u_min, [-.03])
+        np.testing.assert_array_equal(plate.initial, [-.17, 0])
+        np.testing.assert_array_equal(plate.preview(0)[[0, -1]], [[0, .05], [0, 0]])
+        # Independently read from the pinned ControlExample(10, 0).
+        control = by_id["osqp-control-n10-s00"]
+        np.testing.assert_allclose(control.initial[:3], [-.40277426, -.20737146, -.40504283], atol=1e-8)
+        np.testing.assert_allclose(control.model.q_terminal[0, :4], [.09258446, -.08910158, .00982523, .05074946],
+                                   atol=1e-8)
+
     def test_inventory_and_replay_dynamics(self):
         names, seeds, families = set(), {}, {}
         for split, expected in (("dev", {"osqp-control": 10, "caesar": 6}),

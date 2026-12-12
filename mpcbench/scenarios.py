@@ -93,6 +93,11 @@ def read_suite(path: Path):
         raise ValueError("unsupported suite version")
     scenarios = []
     for raw in doc["scenarios"]:
+        if doc["version"] == 2 and "origin" in raw:
+            origin = raw["origin"]
+            if not isinstance(origin, dict) or not all(isinstance(origin.get(k), str) and origin[k]
+                                                        for k in ("source", "family")):
+                raise ValueError(f"{raw['id']}: origin needs source and family names")
         model = parse_model(doc["models"][raw["model"]], raw["horizon"])
         t, nx = len(raw["disturbances"]), len(model.q)
         if t < 1 or not isinstance(raw["id"], str) or not raw["id"]:

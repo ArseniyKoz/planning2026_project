@@ -95,7 +95,9 @@ def main(argv=None):
             plugins[name] = info
     except (OSError, KeyError, ValueError, TypeError, ImportError) as error:
         p.error(str(error))
-    origins = {raw["id"]: raw["origin"] for raw in suite["scenarios"] if "origin" in raw}
+    origins = {}
+    if suite["version"] == 2:
+        origins = {raw["id"]: raw["origin"] for raw in suite["scenarios"] if "origin" in raw}
     if args.source:
         available = {origin["source"] for origin in origins.values()}
         if set(args.source) - available:
